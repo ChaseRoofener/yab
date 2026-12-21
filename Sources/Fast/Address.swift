@@ -32,13 +32,15 @@ enum Address {
     static func url(from typed: String, names: Bool) -> URL? {
         let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
-        // A path on this Mac is a file, spaces
+        // A path on this Mac is a file, as a Chromium browser and Safari take one, spaces
         // in its names and all. It is never sent off as a search.
         if let file = file(text) { return file }
         guard !text.contains(" ") else { return nil }
 
-        // Written with a scheme, it is taken at its word.
-        if let split = text.range(of: "://") {
+        // Written with a scheme, it is taken at its word. A "://" after a
+        // "/", "?" or "#" is in the address's own path or query
+        // (web.archive.org/web/2024/https://…, ?next=https://…), not a scheme.
+        if let split = text.range(of: "://"), !text[..<split.lowerBound].contains(where: { "/?#".contains($0) }) {
             let scheme = text[..<split.lowerBound].lowercased()
             guard ours.contains(scheme) else { return nil }
             return ascii(URL(string: text))
@@ -64,6 +66,22 @@ enum Address {
         // connection failure rather than a page. A device that answers only
         // https, a phone's or a router's page, gets there by LocalHTTPS.
         return ascii(URL(string: (isLocal(host) ? "http://" : "https://") + text))
+    }
+
+    /// What the field finished, read back as an address. History names a
+    /// place without its scheme, and without a port that is the scheme's own
+    /// (`History.key`), so the words alone lose them: `place`, the one they
+    /// finished, gives a bare name its address and a server its scheme and
+    /// port back.
+    static func finished(_ words: String, place: URL?) -> URL? {
+        guard let url = url(from: words) else { return place }
+        func bare(_ host: String?) -> String? { host.map { $0.hasPrefix("www.") ? String($0.dropFirst(4)) : $0 } }
+        guard let place, let port = place.port, url.port == nil || url.port == port, bare(url.host()) == bare(place.host()),
+              var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return url }
+        parts.scheme = place.scheme
+        parts.host = place.host()
+        parts.port = port
+        return parts.url ?? url
     }
 
     /// A host typed as it reads, münchen.de, is kept as it is sent,
@@ -162,8 +180,8 @@ enum Address {
     }
 
     /// What the tab says before the page has told us its title: the address,
-    /// with the parts nobody reads taken off. History is kept under it too,
-    /// so the port stays off unless asked for.
+    /// with the parts nobody reads taken off, the port too unless asked for.
+    /// History keeps a port that isn't the scheme's own (History.key).
     static func pretty(_ url: URL) -> String { pretty(url, port: false) }
 
     static func pretty(_ url: URL, port: Bool, keepingWWW: Bool = false) -> String {

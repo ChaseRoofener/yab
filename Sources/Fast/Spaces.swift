@@ -350,12 +350,10 @@ enum Spaces {
         // Brought in before they could be one: joined now, and what each
         // has so far kept (`healLinked`).
         let joined = link(&saved)
-        // Given sign-ins of its own by an iPhone before it stopped offering
-        // that, put back: the shared pins show in it again, its own pins
-        // joining them (Browser.joinShared), and sync hears it shares.
-        let healed = firstShares(&saved)
-        if !joined.isEmpty || healed { write(saved) }
-        if !joined.isEmpty { joinedKept(joined) }
+        if !joined.isEmpty {
+            write(saved)
+            joinedKept(joined)
+        }
         routes = routing(saved)
         sharing = Set(saved.filter { !$0.ownSignIns }.map(\.id))
         // Symbols from before, each its emoji, written back once; one
@@ -412,24 +410,7 @@ enum Spaces {
 
     private static var glazed = false
 
-    /// The first space signs in where the shared pins do, always: its
-    /// sign-ins are everyone's, and Yab offers it no other (SpaceTray's
-    /// Sign-Ins). Sync still carried another device's "its own" for it, from
-    /// an iPhone that offered the choice: the Mac then hid the shared pins
-    /// in it and went on sending them as its pins, so they stayed on the
-    /// iPhone and, made again here, were taken out again (#909). Its store
-    /// is the shared one either way (`store(for:)`), so nothing signs out.
-    /// True if it had to be put back.
-    nonisolated static func firstShares(_ spaces: inout [Space]) -> Bool {
-        guard let at = spaces.firstIndex(where: \.isFirst), spaces[at].ownSignIns || spaces[at].signInWith != nil else { return false }
-        spaces[at].ownSignIns = false
-        spaces[at].signInWith = nil
-        return true
-    }
-
     static func write(_ spaces: [Space]) {
-        var spaces = spaces
-        _ = firstShares(&spaces)
         guard SpaceRecovery.preserveInvalid(at: file) else { return }
         guard let data = try? JSONEncoder().encode(spaces) else { return }
         try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -1330,13 +1311,12 @@ extension Browser {
         }
         let gone = spaces[at]
         let shared = Spaces.sharing.contains(id)
-        let routes = LinkRoutes.shared.routes.filter { $0.space == id }
         let kept = LinkRoutes.shared.kept.filter { $0.space == id }
         spaces.remove(at: at)
         Spaces.sharing.remove(id)
         Spaces.write(spaces)
         // Links its routes sent here go to the space on screen again.
-        LinkRoutes.shared.forget(space: id)
+        let routes = LinkRoutes.shared.forget(space: id)
         // Its store only when no space left signs in with it; the store it
         // used of a space deleted before, when it was the last on it.
         let stores = !gone.ownSignIns ? [] : unusedStores([id, gone.signInWith].compactMap { $0 })
@@ -1781,7 +1761,7 @@ extension Browser {
         if id == spaceID || parked[id] != nil {
             let row = id == spaceID ? tabs : parked[id]?.tabs ?? []
             return row.compactMap { tab in
-                guard !tab.bench, !tab.shy, tab.everywhere == nil, let url = tab.pending ?? tab.address, Session.writes(url) else { return nil }
+                guard !tab.bench, !tab.shy, tab.everywhere == nil, let url = Session.address(of: tab) else { return nil }
                 return (url, tab.title)
             }
         }
@@ -1841,6 +1821,52 @@ enum SpaceAsk {
             guard await Questions.shared.ask(question), !field.trimmed.isEmpty, field.trimmed != space.name else { return }
             then(field.trimmed)
         }
+    }
+}
+
+// MARK: - the glide after a sideways swipe
+
+/// The trackpad's glide after fingers lift from a sideways swipe the
+/// column took. The catch let it through: lifted while drifting down, the
+/// glide scrolled the rows of the space being left as the row of spaces
+/// slid, and the column seemed stuck. A swipe that turned the space keeps
+/// its glide too, until the glide ends or fingers come down again.
+struct SwipeGlide {
+    /// The glide coming is a sideways swipe's, the column's to hold back.
+    private(set) var held = false
+
+    /// The fingers lifted: `sideways` when the swipe was the column's.
+    mutating func lifted(sideways: Bool) { held = sideways }
+
+    /// Whether this event is the held glide's, to be swallowed.
+    mutating func takes(phase: NSEvent.Phase, momentum: NSEvent.Phase) -> Bool {
+        if phase == .began || phase == .mayBegin {
+            held = false
+            return false
+        }
+        guard held, momentum != [] else { return false }
+        if momentum == .ended || momentum == .cancelled { held = false }
+        return true
+    }
+}
+
+/// A swipe's end, owed to the rows when they heard its began. A began with
+/// no move in it goes on to the rows before the catch knows which way the
+/// fingers go, and their scroll view opens a gesture. When the moves after
+/// it go sideways the catch takes them, but taking the end too would leave
+/// that gesture open.
+struct SwipeEnd {
+    /// The rows heard this swipe's began and wait for its end.
+    private(set) var owed = false
+
+    /// Fingers down: `passed` when the began went on to the rows.
+    mutating func began(passed: Bool) { owed = passed }
+
+    /// The swipe ended or was cancelled: whether its end goes on to the
+    /// rows, even when the catch took its moves. Owed once only.
+    mutating func ended() -> Bool {
+        defer { owed = false }
+        return owed
     }
 }
 
@@ -1925,7 +1951,15 @@ struct SpaceSwipe: NSViewRepresentable {
             SpaceSwipe.columns.add(self)
             spaceButtons.removeAll()
             monitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .otherMouseDown, .otherMouseUp, .swipe]) { [weak self] event in
-                AppKitMainThread.sync { self?.heard(event) ?? event }
+                // Not `self?.heard(event) ?? event`: optional chaining
+                // folds heard's nil, the event taken, into self's, and the
+                // `??` handed every taken event back. A sideways swipe's
+                // moves, its drift up or down too, went on to the rows of
+                // the space being left, which scrolled under the fingers.
+                AppKitMainThread.sync {
+                    guard let self else { return event }
+                    return self.heard(event)
+                }
             }
         }
 
@@ -1945,6 +1979,9 @@ struct SpaceSwipe: NSViewRepresentable {
             return abs(speed) > 600 && (speed < 0) == (travel < 0)
         }
         private var sideways: Bool?
+        /// The glide after a sideways swipe, held back (SwipeGlide).
+        private var glide = SwipeGlide()
+        private var end = SwipeEnd()
 
         /// Fingers down again on a gesture whose end never came here, gone
         /// to another window or another app (a swipe of three fingers to
@@ -2032,10 +2069,13 @@ struct SpaceSwipe: NSViewRepresentable {
                 travel = 0
                 recent = []
                 wheel.reset()
+                glide = SwipeGlide()
+                end = SwipeEnd()
                 return event
             }
             if column, event.phase == [], event.momentumPhase == [] { return wheeled(event) }
             guard Swipe.isGesture(event) else { return event }
+            if glide.takes(phase: event.phase, momentum: event.momentumPhase) { return nil }
             if column, event.phase == .began || event.phase == .ended || event.phase == .cancelled {
                 MainActor.assumeIsolated {
                     SpaceSwipe.note(event.phase == .began
@@ -2051,9 +2091,12 @@ struct SpaceSwipe: NSViewRepresentable {
                 owned = false
                 paging = false
                 unpaged = false
+                end = SwipeEnd()
                 return event
             case .began:
                 lose()
+                // Goes on to the rows unless taken below, sideways.
+                end.began(passed: true)
                 owned = browser?.swipesSpaces == true
                     && bounds.contains(convert(event.locationInWindow, from: nil))
                     // Begun on the island: that swipe swaps players, or
@@ -2069,15 +2112,20 @@ struct SpaceSwipe: NSViewRepresentable {
             default:
                 // Ended, cancelled, or the momentum after: the gesture is over.
                 let mine = owned && sideways == true
+                // When the rows heard the began, this end closes their
+                // gesture, even when the catch took the moves (SwipeEnd).
+                var owed = false
                 if event.phase == .ended || event.phase == .cancelled {
                     owned = false
+                    owed = end.ended()
+                    glide.lifted(sideways: mine)
                     // The row of spaces goes on the way the fingers went,
                     // or to whichever shows more (SpacePaging).
                     if mine, paging {
                         paging = false
                         let speed = SpacePaging.speed(recent.map { ($0.0, Double($0.1)) }, liftedAt: event.timestamp)
                         MainActor.assumeIsolated { SpacePager.shared.release(speed: CGFloat(speed)) }
-                        return nil
+                        return owed ? event : nil
                     }
                     // Gone quiet before lifting is no flick.
                     recent.removeAll { event.timestamp - $0.0 > 0.06 }
@@ -2095,7 +2143,7 @@ struct SpaceSwipe: NSViewRepresentable {
                                 browser.switchSpace(to: order[here + way].id)
                             }
                         }
-                        return nil
+                        return owed ? event : nil
                     }
                     if mine, let browser {
                         // Across the top, any way toward a neighbor brings
@@ -2103,13 +2151,15 @@ struct SpaceSwipe: NSViewRepresentable {
                         MainActor.assumeIsolated { SpacePull.shared.release(browser) }
                     }
                 }
-                return mine && event.momentumPhase == [] ? nil : event
+                return mine && event.momentumPhase == [] && !owed ? nil : event
             }
             guard owned else { return event }
             if sideways == nil, event.scrollingDeltaX != 0 || event.scrollingDeltaY != 0 {
                 sideways = abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY)
             }
             guard sideways == true, let browser else { return event }
+            // Every way on from here takes the event, a sideways began too.
+            if event.phase == .began { end.began(passed: false) }
             travel += event.scrollingDeltaX
             // Timed by the trackpad, not as they arrive: moves held up
             // behind a busy frame come in a bunch and would read as a flick.

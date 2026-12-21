@@ -12,8 +12,8 @@ import Security
 //
 // A task starts on the first account in your order that has room left, and
 // one that runs out mid-task carries on, same conversation, on the next:
-// each extra folder links the usual one's conversations (projects/,
-// sessions/), so `--resume` finds the thread whichever account resumes it.
+// Claude links projects. New managed Codex homes link Yab’s own rollouts,
+// importing an older thread only when asked to resume or fork it.
 //
 // How much room is left is only what the agents themselves say: Claude
 // Code's stream carries a rate_limit_event on every run, and Codex's server
@@ -93,6 +93,11 @@ final class PlanAccounts: ObservableObject {
     @Published private(set) var usual: [String: PlanAccount] = [:]
     /// Accounts whose CLI says they are signed out.
     @Published private(set) var signedOut: Set<String> = []
+    /// Accounts the CLI itself said are signed out (`auth status`, or a run
+    /// refused for its token). A passive look reads only the files the CLI
+    /// leaves behind, and they keep the email after the token goes, so only
+    /// the CLI saying signed in again, or a sign-in, takes one off.
+    @Published private(set) var lost: Set<String> = []
     /// The CLI an account is being added to, while its sign-in is open.
     @Published private(set) var adding: String?
     /// Where the add is, for its row's words.
@@ -145,6 +150,7 @@ final class PlanAccounts: ObservableObject {
         if let data = settings.data(forKey: "plans.usual"),
            let saved = try? JSONDecoder().decode([String: PlanAccount].self, from: data) { usual = saved }
         signedOut = Set(settings.stringArray(forKey: "plans.signedOut") ?? [])
+        lost = Set(settings.stringArray(forKey: "plans.lost") ?? [])
         if let data = settings.data(forKey: "plans.heard"),
            let saved = try? JSONDecoder().decode([String: HeardPlan].self, from: data) { heardPlans = saved }
         for cli in AgentSetupModel.clis where cli != "gemini" && usual[cli] == nil { usual[cli] = PlanAccount(id: cli, cli: cli) }
@@ -155,6 +161,24 @@ final class PlanAccounts: ObservableObject {
         settings.set(order, forKey: "plans.order")
         settings.set(try? JSONEncoder().encode(usual), forKey: "plans.usual")
         settings.set(Array(signedOut).sorted(), forKey: "plans.signedOut")
+        settings.set(Array(lost).sorted(), forKey: "plans.lost")
+    }
+
+    /// The CLI said this account is signed out: tasks stop starting on it,
+    /// and the lists say so, until it is signed in again.
+    /// An old process can outlive a successful renewal of the same slot.
+    /// Only a failure from the current config folder can invalidate it.
+    @discardableResult
+    func lostSignIn(_ id: String?, cli: String, environment: [String: String]? = nil) -> Bool {
+        let id = id ?? cli
+        guard let active = account(id), active.cli == cli else { return false }
+        if let environment, let home = active.home, cli == "codex" || cli == "claude" {
+            guard environment[cli == "codex" ? "CODEX_HOME" : "CLAUDE_CONFIG_DIR"] == home else { return false }
+        }
+        lost.insert(id)
+        signedOut.insert(id)
+        save()
+        return true
     }
 
     private func saveQuotas() {
@@ -191,6 +215,17 @@ final class PlanAccounts: ObservableObject {
     /// another plan's room doesn't.
     func full(_ id: String, now: Date = Date()) -> Bool {
         (fullest(id, now: now) ?? 0) >= 1
+    }
+
+    /// A managed Codex thread can only continue on a login sharing
+    /// its store. Keep incompatible accounts separate from spent ones:
+    /// a login can be renewed before the next attempt.
+    func excludingOtherCodexStores(_ spent: Set<String>, keeping store: URL?) -> Set<String> {
+        guard let store else { return spent }
+        return spent.union(all("codex").compactMap { account -> String? in
+            guard let home = account.home else { return account.id }
+            return AgentCarry.sameStore("codex", URL(fileURLWithPath: home), store) ? nil : account.id
+        })
     }
 
     /// The account a task on this agent starts on: the first with room
@@ -276,6 +311,7 @@ final class PlanAccounts: ObservableObject {
     func heard(_ account: PlanAccount, signedIn: Bool, revision: Int) {
         guard self.account(account.id) == account, identityRevision(account.id) == revision,
               signedOut.contains(account.id) == signedIn else { return }
+        if signedIn, lost.contains(account.id) { return }
         if signedIn { signedOut.remove(account.id) } else { signedOut.insert(account.id) }
         save()
     }
@@ -450,6 +486,10 @@ final class PlanAccounts: ObservableObject {
                 guard permit.valid else { asking[account.id] = nil; return }
                 if let said = await Self.usage(cli, binary: binary, env: env, in: folder, permit: permit), permit.valid {
                     if cli == "codex" { heard(codexAsked: said, on: account.id) } else { heard(claudeUsage: said, on: account.id) }
+                } else if permit.valid {
+                    // No usage: its CLI says whether it is still signed in,
+                    // so the lists stop offering a plan whose token went.
+                    await remember(account, binary: binary, base: found.env, permit: permit)
                 }
                 if cli == "codex", permit.valid { await renew(account.id, binary: binary, env: env, in: folder, permit: permit) }
                 asking[account.id] = nil
@@ -606,6 +646,19 @@ final class PlanAccounts: ObservableObject {
     }
 
     /// Words that mean a plan turned a request away for its limits.
+    /// What a CLI says when its sign-in is gone: Claude Code's "Your access
+    /// token could not be refreshed. Please log out and sign in again.",
+    /// its "Please run /login", an expired or revoked OAuth token.
+    nonisolated static func signedOutWords(_ said: String) -> Bool {
+        let lower = said.lowercased()
+        // Refresh can fail because of a temporary outage. Require an
+        // explicit authentication failure before removing the account.
+        return ["refresh token was revoked", "refresh token has already been used", "refresh token expired",
+                "please run /login", "not logged in", "oauth token has expired",
+                "oauth token has been revoked", "invalid_grant", "log out and sign in again", "authentication_error"]
+            .contains { lower.contains($0) }
+    }
+
     nonisolated static func limitWords(_ said: String) -> Bool {
         let lower = said.lowercased()
         return ["usage limit", "usage_limit", "rate limit", "rate_limit", "hit your", "weekly limit", "limit reached", "status\":429",
@@ -732,7 +785,7 @@ final class PlanAccounts: ObservableObject {
                 guard looking == mine else { return }
                 guard self.account(account.id) == account,
                       identityChanges[account.id, default: 0] == revision else { continue }
-                if who.signedIn { signedOut.remove(account.id) } else { signedOut.insert(account.id) }
+                if who.signedIn, !lost.contains(account.id) { signedOut.remove(account.id) } else { signedOut.insert(account.id) }
                 guard who.signedIn else {
                     // The CLI may retain the identity after its token goes.
                     var remembered = account
@@ -852,11 +905,11 @@ final class PlanAccounts: ObservableObject {
     /// Whether a generic password of this service is in the keychain. Its
     /// attributes only, never its secret, with no prompt allowed: a locked
     /// or guarded item still counts as there.
-    nonisolated static func inKeychain(_ service: String) -> Bool {
+    @Sendable nonisolated static func inKeychain(_ service: String) -> Bool {
         inKeychain(service, account: nil)
     }
 
-    nonisolated static func inKeychain(_ service: String, account: String?) -> Bool {
+    @Sendable nonisolated static func inKeychain(_ service: String, account: String?) -> Bool {
         let context = LAContext()
         context.interactionNotAllowed = true
         var query: [String: Any] = [
@@ -898,19 +951,26 @@ final class PlanAccounts: ObservableObject {
     /// status`. Codex doesn't: its
     /// sign-in's id token says, read here for the email and plan only.
     static func identify(_ account: PlanAccount, binary: String, env: [String: String], permit: ProviderLaunchPermit? = nil) async -> (signedIn: Bool, email: String?, plan: String?) {
-        guard let permit = permit ?? ProviderConsent.shared.permit(account.cli) ?? ProviderConsent.shared.connectionPermit(account.cli), permit.valid else { return (false, nil, nil) }
+        await checkedIdentity(account, binary: binary, env: env, permit: permit) ?? (false, nil, nil)
+    }
+
+    /// A missing executable, timeout or signal tells us nothing about the
+    /// saved login. Explicit connections still require positive success.
+    private static func checkedIdentity(_ account: PlanAccount, binary: String, env: [String: String],
+                                        permit: ProviderLaunchPermit?) async -> (signedIn: Bool, email: String?, plan: String?)? {
+        guard let permit = permit ?? ProviderConsent.shared.permit(account.cli) ?? ProviderConsent.shared.connectionPermit(account.cli), permit.valid else { return nil }
         if account.cli == "cursor" { return await CursorRunner.identify(binary: binary, env: env, permit: permit) }
         if account.cli == "codex" {
             let (code, _) = await Shell.run(binary, ["login", "status"], env: env, permit: permit)
-            guard permit.valid else { return (false, nil, nil) }
+            guard permit.valid, code == 0 || code == 1 else { return nil }
             let signedIn = code == 0
             let home = account.home.map { URL(fileURLWithPath: $0) } ?? AgentSetup.home.appendingPathComponent(".codex")
             let who = await read("codex", env: ["CODEX_HOME": home.path])
-            guard permit.valid else { return (false, nil, nil) }
+            guard permit.valid else { return nil }
             return (signedIn, who.email, who.plan)
         }
         let (code, output) = await Shell.run(binary, ["auth", "status"], env: env, permit: permit)
-        guard permit.valid else { return (false, nil, nil) }
+        guard permit.valid, code == 0 || code == 1 else { return nil }
         guard let status = try? JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any]
         else { return (code == 0, nil, nil) }
         let config = account.home.map { URL(fileURLWithPath: $0).appendingPathComponent(".claude.json") } ?? AgentSetup.claudeConfig
@@ -938,13 +998,17 @@ final class PlanAccounts: ObservableObject {
     func remember(_ account: PlanAccount, binary: String, base: [String: String], permit: ProviderLaunchPermit? = nil) async {
         let authority = consent ?? ProviderConsent.shared
         guard let permit = permit ?? authority.permit(account.cli) ?? authority.connectionPermit(account.cli), permit.valid else { return }
-        let who = await Self.identify(account, binary: binary, env: env(account, base: base), permit: permit)
-        guard permit.valid, self.account(account.id) == account else { return }
+        let revision = identityRevision(account.id)
+        guard let who = await Self.checkedIdentity(account, binary: binary, env: env(account, base: base), permit: permit),
+              permit.valid, identityRevision(account.id) == revision, self.account(account.id) == account else { return }
         var current = account
         current.email = who.email ?? account.email
         current.plan = settled(account.id, token: who.plan) ?? account.plan
         put(current)
-        if who.signedIn { signedOut.remove(account.id) } else { signedOut.insert(account.id) }
+        // Codex's `login status` reads its auth.json, which outlives a
+        // revoked token: only a sign-in takes a lost Codex account back.
+        if who.signedIn, account.cli == "codex", lost.contains(account.id) {
+        } else if who.signedIn { signedOut.remove(account.id); lost.remove(account.id) } else { signedOut.insert(account.id); lost.insert(account.id) }
         save()
     }
 
@@ -968,13 +1032,13 @@ final class PlanAccounts: ObservableObject {
             existing.plan = candidate.plan ?? existing.plan
             if heardPlans.removeValue(forKey: existing.id) != nil { saveHeard() }
             put(existing)
-            signedOut.remove(existing.id)
+            signedOut.remove(existing.id); lost.remove(existing.id)
             asked[existing.id] = nil
             save()
             return existing
         }
         extras.append(candidate)
-        signedOut.remove(candidate.id)
+        signedOut.remove(candidate.id); lost.remove(candidate.id)
         save()
         return candidate
     }
@@ -1002,16 +1066,29 @@ final class PlanAccounts: ObservableObject {
 
     /// A new account's folder: its own sign-in and settings, the usual
     /// folder's conversations and instructions.
+    static func linkCodexHistory(home: URL, store: URL) {
+        let manager = FileManager.default
+        for name in ["sessions", "archived_sessions"] {
+            let target = store.appendingPathComponent(name)
+            try? manager.createDirectory(at: target, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            // Creation is exclusive. Never replace an existing login's store.
+            try? manager.createSymbolicLink(at: home.appendingPathComponent(name), withDestinationURL: target)
+        }
+    }
+
     private static func make(_ cli: String, id: String) -> URL {
         let home = Store.file("plans/" + id)
         let manager = FileManager.default
         try? manager.createDirectory(at: home, withIntermediateDirectories: true)
         let usual = usualHome(cli)
-        let shared = cli == "codex" ? ["sessions", "config.toml", "AGENTS.md"] : ["projects", "settings.json", "CLAUDE.md", "skills"]
-        let folders: Set<String> = ["sessions", "projects"]
+        // A cold state database indexes every rollout on first startup.
+        // A short usage probe can interrupt this and block subsequent turns.
+        // Never make a new login scan the user's entire desktop history.
+        if cli == "codex" { linkCodexHistory(home: home, store: Store.file("codex")) }
+        let shared = cli == "codex" ? ["config.toml", "AGENTS.md"] : ["projects", "settings.json", "CLAUDE.md", "skills"]
+        let folders: Set<String> = ["projects"]
         for name in shared {
-            let target = cli == "codex" && Store.testing && name == "sessions"
-                ? Store.file("codex/sessions") : usual.appendingPathComponent(name)
+            let target = usual.appendingPathComponent(name)
             if folders.contains(name) { try? manager.createDirectory(at: target, withIntermediateDirectories: true) }
             guard manager.fileExists(atPath: target.path) else { continue }
             try? manager.createSymbolicLink(at: home.appendingPathComponent(name), withDestinationURL: target)
@@ -1042,7 +1119,7 @@ final class PlanAccounts: ObservableObject {
             let home = Self.make(cli, id: id)
             var account = PlanAccount(id: id, cli: cli, home: home.path)
             let env = env(account, base: found.env)
-            let end = await Agents.shared.connect(cli, binary: binary, env: env, in: browser, privately: true, permit: permit) { [weak self] page in
+            let end = await Agents.shared.connect(cli, binary: binary, env: env, in: browser, privately: true, permit: permit) { [weak self = self] page in
                 guard let self, self.adding == cli, self.step != .checking else { return }
                 self.step = Step(page)
             }
@@ -1118,7 +1195,7 @@ final class PlanAccounts: ObservableObject {
         AgentKey.keep(id, key: key)
         extras.append(account)
         order = order.filter { !$0.hasPrefix(cli) } + all(cli).map(\.id)
-        signedOut.remove(id)
+        signedOut.remove(id); lost.remove(id)
         save()
         authority.grant(cli)
         return nil
@@ -1141,7 +1218,7 @@ final class PlanAccounts: ObservableObject {
         account.tail = AgentKey.tail(key)
         put(account)
         quotas[id] = nil
-        signedOut.remove(id)
+        signedOut.remove(id); lost.remove(id)
         save()
         saveQuotas()
         authority.grant(account.cli)
@@ -1186,7 +1263,7 @@ final class PlanAccounts: ObservableObject {
         extras.removeAll { $0.id == id }
         order.removeAll { $0 == id }
         quotas[id] = nil
-        signedOut.remove(id)
+        signedOut.remove(id); lost.remove(id)
         if heardPlans.removeValue(forKey: id) != nil { saveHeard() }
         save()
         saveQuotas()

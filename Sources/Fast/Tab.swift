@@ -62,8 +62,8 @@ enum Web {
 
     /// ⌫ on a page is WebKit's Back, and ⇧⌫ its Forward, when nothing
     /// editable has the keyboard and the page leaves the key alone: on in a
-    /// WKWebView unless the app turns it off, which is WebKit's default
-    /// (Chrome and Arc have no such key either). A press with a video's player focused, a
+    /// WKWebView unless the app turns it off, as the system browser does (Chrome and Arc
+    /// have no such key either). A press with a video's player focused, a
     /// click on it having put the keyboard there, took a YouTube watch page
     /// back to YouTube's home, the video gone with it (#262,
     /// evals/delete-key). Back stays ⌘[ and ⌘←. YAB_BACKSPACE_BACK=1 keeps
@@ -75,6 +75,17 @@ enum Web {
         guard preferences.responds(to: selector) else { return }
         typealias Setter = @convention(c) (AnyObject, Selector, Bool) -> Void
         unsafeBitCast(preferences.method(for: selector), to: Setter.self)(preferences, selector, on)
+    }
+
+    /// Global Privacy Control: `Sec-GPC: 1` on a page's, frames' and subresources'
+    /// requests to secure origins, and `navigator.globalPrivacyControl`. Public on
+    /// macOS 27 only; set by name because releases build against the macOS 26 SDK.
+    static func globalPrivacyControl(_ config: WKWebViewConfiguration) {
+        let preferences: WKWebpagePreferences = config.defaultWebpagePreferences
+        let selector = NSSelectorFromString("setGlobalPrivacyControlEnabled:")
+        guard preferences.responds(to: selector) else { return }
+        typealias Setter = @convention(c) (AnyObject, Selector, Bool) -> Void
+        unsafeBitCast(preferences.method(for: selector), to: Setter.self)(preferences, selector, true)
     }
 
     /// Where yab's own page scripts run, and where their messages come
@@ -126,7 +137,7 @@ enum Web {
         return os >= 26 ? "\(os).0" : "\(os + 3).0"
     }
 
-    /// A call's speaker chosen in the page (#257). WebKit
+    /// A call's speaker chosen in the page, as in a Chromium browser (#257). WebKit
     /// lists speakers to a page ("audiooutput" in enumerateDevices) and
     /// gives its audio and video elements `setSinkId` under these flags,
     /// on by default in macOS 26's WebKit and set here for any other
@@ -168,7 +179,7 @@ enum Web {
     }
 
     /// A page draws at the screen's own rate, 120 Hz on a ProMotion screen,
-    /// like Arc. WebKit holds a page's rendering updates
+    /// as in a Chromium browser and Arc. WebKit holds a page's rendering updates
     /// (requestAnimationFrame, scrolling a page drives, its painting) near
     /// 60 a second under this flag, on by default: Safari's Feature Flags
     /// call it "Prefer Page Rendering Updates near 60fps", and with it off
@@ -190,6 +201,7 @@ enum Web {
         let config = WKWebViewConfiguration()
         MainActor.assumeIsolated { AppleWritingTools.configure(config) }
         config.processPool = pool
+        globalPrivacyControl(config)
         // ⌫ is no Back on a page, whatever else is cut (Web.backspaceNavigation, #262).
         Web.backspaceNavigation(config.preferences, on: Web.backspaceGoesBack)
         if LinkGap.cut("config") {
@@ -217,6 +229,12 @@ enum Web {
         // page comes back.
         // yab://task, and the handler only that page can talk to.
         if !LinkGap.cut("diary") { MainActor.assumeIsolated { DiaryPage.attach(config) } }
+        // A DRM extension's overlay pages, iframes and assets a WebKit page
+        // of the site embeds. Inert everywhere else: only those scripts load
+        // that scheme.
+        if #available(macOS 15.4, *) {
+            config.setURLSchemeHandler(ChromiumDRMResources.shared, forURLScheme: "chrome-extension")
+        }
         if !LinkGap.cut("ua") { config.applicationNameForUserAgent = Web.userAgentName }
         if LinkGap.cut("prefs") {
             if !LinkGap.cut("localnet") { MainActor.assumeIsolated { LocalNetwork.protect(config.userContentController) } }
@@ -236,7 +254,7 @@ enum Web {
         // Off, WebKit dropped those sign-ins without a word.
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
         config.mediaTypesRequiringUserActionForPlayback = .audio
-        // A page out of sight runs on, slowed,
+        // A page out of sight runs on, slowed, as a Chromium browser's hidden tabs do,
         // where WebKit and Safari stop it: coming back to a stopped page
         // waited 120 ms or more one switch in ten, while a running one is
         // there at once (evals/lowram, policy.sh: 128 to 66 ms at the 90th
@@ -261,7 +279,7 @@ enum Web {
         Web.smoothScrolling(config.preferences)
         Web.fullFrameRate(config.preferences)
         if Store.testing { WebFeature.fromEnvironment(config.preferences) }
-        // A hidden page's timers wait longer and longer.
+        // A hidden page's timers wait longer and longer, as in the system browser.
         if Web.slowsHiddenTimers { Web.hiddenTimers(config.preferences, slowDown: true) }
         return config
     }
@@ -327,7 +345,11 @@ final class Tab: ObservableObject, Identifiable, Relaying {
     /// own a second page and never construct a WebKit page for another engine.
     var built: PageView? { builtPage?.webKit }
     @ObservationIgnored private(set) var builtPage: (any PageHandle)? {
-        didSet { ChromiumTabGroups.shared.changed() }
+        didSet {
+            ChromiumTabGroups.shared.changed()
+            // A code card's "Fill on" button needs the page waiting for it.
+            if waitingCode != nil, (oldValue == nil) != (builtPage == nil) { MailCodeState.boxMoved() }
+        }
     }
     /// Chromium keeps its browser/controller while the renderer is discarded.
     @ObservationIgnored private var sleepingChromium: ChromiumPage?
@@ -543,7 +565,7 @@ final class Tab: ObservableObject, Identifiable, Relaying {
     var store: WKWebsiteDataStore { madeConfiguration?.websiteDataStore ?? laterStore ?? configuration.websiteDataStore }
     /// Whether its page was made with the extension controller in it: every
     /// ordinary tab, and a private one only when extensions were allowed
-    /// there as it was made (a controller can't be added to a page later).
+    /// there as it was made (a controller can't be added to a page later). 
     @available(macOS 15.4, *)
     var carriesExtensions: Bool { configuration.webExtensionController != nil }
     /// The extension controller its page's configuration carries, its
@@ -690,7 +712,7 @@ final class Tab: ObservableObject, Identifiable, Relaying {
     /// as last set; nil before it ever was.
     @ObservationIgnored private var timersSlowed: Bool?
 
-    /// A hidden page's timers slow down, but an agent's
+    /// A hidden page's timers slow down, as the system browser's do, but an agent's
     /// tab and a site kept awake (a chat, mail, music: AwakeSites) keep
     /// WebKit's pace, since they are wanted working out of sight.
     func paceHiddenTimers() {
@@ -1087,7 +1109,11 @@ final class Tab: ObservableObject, Identifiable, Relaying {
         retainingEngineTitle = false
         title = ""
         Favicons.shared.navigationStarted(for: self)
-        icon = Tab.ownIcon(url) ?? url.flatMap(Favicons.shared.pageIcon)
+        // No destination yet: a reload or a woken tab, still on the page
+        // its icon belongs to (#735). Another page's address, when it
+        // arrives, comes back here with it.
+        guard let url else { return }
+        icon = Tab.ownIcon(url) ?? Favicons.shared.pageIcon(url)
     }
 
     /// Both engines commit a new document, even though their history and
@@ -1377,7 +1403,7 @@ final class Tab: ObservableObject, Identifiable, Relaying {
     /// A pin or a kept tab is one tab to the person, though every window
     /// holds a tab and a page of its own for it (SharedPins.swift,
     /// KeptEverywhere.swift): silenced in one window, it is silenced in
-    /// every one, like a single tab (feedback #2018: the pin muted
+    /// every one, as a Chromium browser's single tab is (feedback #2018: the pin muted
     /// in one window pinged from the other's copy, or from the copy left
     /// in its place when its page went over).
     func mute(_ on: Bool) {
@@ -1585,7 +1611,7 @@ final class Tab: ObservableObject, Identifiable, Relaying {
     /// The Developer Tools card is out over this tab (DevTools.swift).
     @ObservationIgnored var toolsOpen: ((Tab) -> Bool)?
     /// Its Developer Tools were out, on this pane, when another tab came
-    /// in front: they are this tab's, away while it is, and
+    /// in front: as in a Chromium browser they are this tab's, away while it is, and
     /// back with it (Browser.devFollows).
     @ObservationIgnored var devKept: DevPane?
     /// Chrome's DevTools of this tab, while it has a card (ChromiumDevTools.swift).
@@ -1948,8 +1974,8 @@ final class Tab: ObservableObject, Identifiable, Relaying {
     /// and extensions don't see it (`Extensions.offered`): an Arc import
     /// of 1,400 kept rows made every tabs.query cost the square of them
     /// on the main thread (feedback #1039). A tab put to sleep for not
-    /// being looked at (`sleep`) is still an open one, a
-    /// discarded tab.
+    /// being looked at (`sleep`) is still an open one, as a Chromium browser's
+    /// discarded tab is.
     @ObservationIgnored private(set) var unopened = false {
         didSet { if unopened != oldValue { Tab.unopenedChanged.send(self) } }
     }
@@ -1970,7 +1996,7 @@ final class Tab: ObservableObject, Identifiable, Relaying {
     @ObservationIgnored private var memoryBehind = false
     /// The page's own history as it stands, its view's or the one kept
     /// while asleep, for a ghost: ⌘⇧T brings the tab back with Back still
-    /// going back. Asleep, any view it has holds nothing
+    /// going back, as a Chromium browser does. Asleep, any view it has holds nothing
     /// of the page yet, a blank one's history.
     var history: Any? { asleep ? memory : webKitOnly("WebKit native page state", build: false)?.interactionState }
     /// Where the page was scrolled when it went down, asleep or its process
@@ -1980,6 +2006,14 @@ final class Tab: ObservableObject, Identifiable, Relaying {
     /// has nothing to put back from: either way the page came back at its
     /// top (feedback #44).
     @ObservationIgnored private(set) var place: (url: URL, y: Double)?
+    /// What was typed in the page's boxes and not yet sent, word for word,
+    /// as the page last said (forms.js `kept`), and the same taken aside when
+    /// its process went, for `returnTyped` once it is loaded again: YabCore
+    /// going takes every Chromium page with it, and the reload used to wipe
+    /// what you were typing (R3162). Memory only, never stored, synced or
+    /// sent, and gone with the tab.
+    @ObservationIgnored private(set) var typed: TypedText?
+    @ObservationIgnored private(set) var typedToReturn: TypedText?
     /// How far down the page it was read, 0 to 1 by hundredths, nil at the
     /// top: written with the row, so a relaunch and another Mac in sync
     /// come back to the same part of it, whatever the window's width.
@@ -2224,6 +2258,8 @@ final class Tab: ObservableObject, Identifiable, Relaying {
             configuration.perform(Tab.relatedSelector, with: spare)
         }
         let web = OpenTrace.time("build.webview") { PageView(frame: .zero, configuration: configuration) }
+        web.navigationEvents.keepsOpener = { [weak self] in self?.scripted != nil }
+        web.navigationEvents.sentByYab = { [weak self] in self?.engineSent }
         if engineFactory.kinds.contains(.chromium) {
             let originalProfile = chromiumProfile
             web.navigationEvents.routeSiteEngine = { [weak self] request, byPerson in
@@ -2239,7 +2275,7 @@ final class Tab: ObservableObject, Identifiable, Relaying {
                 // What the bridges couldn't do costs a cookie or an extension on
                 // this page, never the page: a canceled hop of a sign-in looked
                 // like the site refusing it.
-                do { try await ChromiumDRMCookies.of(self).prepare(for: url, in: .webKit) }
+                do { try await ChromiumDRMCookies.of(self).prepare(for: url, in: .webKit, page: self.id) }
                 catch { NSLog("Cookie bridge: not carried before a WebKit page: %@", String(describing: type(of: error))) }
                 guard !self.gone else { throw CancellationError() }
                 if !self.shy {
@@ -2253,8 +2289,9 @@ final class Tab: ObservableObject, Identifiable, Relaying {
             }
         }
         if engineFactory.kinds.contains(.chromium) {
-            web.navigationEvents.redirected = { [weak self] url in ChromiumDRMCookies.session(of: self)?.touched(url, by: .webKit) }
-            web.navigationEvents.prepareFrame = { [weak self] url in await ChromiumDRMCookies.session(of: self)?.prepareFrame(url) }
+            web.navigationEvents.redirected = { [weak self] url in ChromiumDRMCookies.session(of: self)?.touched(url, by: .webKit, in: self?.id) }
+            web.navigationEvents.prepareFrame = { [weak self] url in await ChromiumDRMCookies.session(of: self)?.prepareFrame(url, in: self?.id) }
+            web.navigationEvents.committed = { [weak self] url in ChromiumDRMCookies.session(of: self)?.pageCommitted(url, by: .webKit, in: self?.id) }
         }
         if sibling != nil || spare != nil { configuration.perform(Tab.relatedSelector, with: nil) }
         if let spare {
@@ -2398,6 +2435,11 @@ final class Tab: ObservableObject, Identifiable, Relaying {
         web.onSplitLink = { [weak self] url in
             guard let self else { return }
             (self.delegate as? Browser)?.splitLink(url, from: self)
+        }
+        if !shy {
+            web.onPrivateLink = { [weak self] url in
+                (self?.delegate as? Browser)?.newPrivateWindow(opening: url)
+            }
         }
         web.onHideAt = { [weak self] point in
             guard let self else { return }
@@ -2622,7 +2664,7 @@ final class Tab: ObservableObject, Identifiable, Relaying {
     /// (ChromiumWebAuthn+Conditional.swift).
     @ObservationIgnored var fieldWebAuthn = false
     /// Its form takes passkeys (a box of it marked webauthn): nothing goes
-    /// in by itself, as Chromium waits for a pick on such a form.
+    /// in by itself, as a Chromium browser waits for a pick on such a form.
     @ObservationIgnored var fieldWebAuthnForm = false
     @ObservationIgnored var fieldAutomatic = false
     @ObservationIgnored var fieldDocument: String?
@@ -2639,13 +2681,19 @@ final class Tab: ObservableObject, Identifiable, Relaying {
     /// Whether the page is dark under that box (`DropFrame.ground`).
     @ObservationIgnored var fieldDark: Bool?
     /// The box asks for a code a site sent, not for an account.
-    struct WaitingCode {
+    struct WaitingCode: Equatable {
         let document: String
         let field: String
         let request: CodeRequest
         let address: URL
     }
-    @ObservationIgnored var waitingCode: WaitingCode?
+    @ObservationIgnored var waitingCode: WaitingCode? {
+        didSet { if Self.codeBoxMoves(from: oldValue, to: waitingCode) { MailCodeState.boxMoved() } }
+    }
+
+    /// The same box, or none, set again, which Forms does on every field
+    /// message, moves nothing.
+    nonisolated static func codeBoxMoves(from old: WaitingCode?, to new: WaitingCode?) -> Bool { old != new }
     @ObservationIgnored var fieldCode = false
     @ObservationIgnored var fieldCodeRequest = CodeRequest()
     /// Where that box last was, in points, for a list that comes up later
@@ -2908,7 +2956,7 @@ final class Tab: ObservableObject, Identifiable, Relaying {
     /// for Yab's own list, which listed that frame's site. Everyone else,
     /// an agent, a place, a manager, fills the page itself.
     func fill(user: String, password: String, agent: Bool = false, automatic: Bool = false, caret: Bool = false,
-              proven: Bool = false, done: ((Filled) -> Void)? = nil) {
+              proven: Bool = false, pickedName: UUID? = nil, done: ((Filled) -> Void)? = nil) {
         guard builtPage != nil else { done?(.gone); return }
         let frame = caret ? fieldFrame : nil
         let target = frame.flatMap { Tab.url(of: $0.origin) } ?? address
@@ -2942,6 +2990,14 @@ final class Tab: ObservableObject, Identifiable, Relaying {
                       let responder = window.firstResponder as? NSView,
                       responder === web || responder.isDescendant(of: web)
                 else { done?(.gone); return }
+            }
+            if let pickedName {
+                guard let data = try? JSONEncoder().encode([pickedName.uuidString, user]),
+                      let literal = String(data: data, encoding: .utf8) else { done?(.gone); return }
+                web.runInYab("window.__yabForms?.fillPickedName(...\(literal))") { result in
+                    done?((result as? Bool) == true ? .filled : .gone)
+                }
+                return
             }
             let script = Tab.fillScript(user: user, password: password, automaticDocument: document, automaticField: identity)
             guard let frame = self.fieldFrame, caret else {
@@ -3927,13 +3983,13 @@ final class Tab: ObservableObject, Identifiable, Relaying {
         guard !shy else { return }
         let turn = picturing
         let file = Tab.pictureFile(id)
-        Tab.disk.async {
+        Tab.disk.async { [weak self] in
             try? FileManager.default.createDirectory(at: Tab.pictures, withIntermediateDirectories: true)
             let written = (try? data.write(to: file)) != nil
-            DispatchQueue.main.async { [weak self] in
-                guard let self, written, picturing == turn else { return }
-                picture = nil
-                pictured = true
+            DispatchQueue.main.async {
+                guard let self, written, self.picturing == turn else { return }
+                self.picture = nil
+                self.pictured = true
             }
         }
     }
@@ -4038,6 +4094,7 @@ final class Tab: ObservableObject, Identifiable, Relaying {
             Watchdog.note("page loaded again after its process ended: \(reason?.word ?? "unknown")")
         }
         notePlace()
+        noteTyped()
         failure = nil
         if engineKind != .webKit { page.navigate(to: URLRequest(url: address)); return }
         loadAndVerify(address)
@@ -4048,6 +4105,67 @@ final class Tab: ObservableObject, Identifiable, Relaying {
     func notePlace() {
         guard let url = address else { return }
         if lastY > 1 { place = (url, lastY) } else if place?.url != url { place = nil }
+    }
+
+    struct TypedText: Equatable {
+        let url: URL
+        let fields: [[String: String]]
+        /// Recovery stays in the store/profile where the words were typed.
+        let store: ObjectIdentifier?
+        let profile: String?
+
+        /// forms.js's `kept`: boxes by address, their words and kind.
+        static func from(_ kept: Any?, at url: URL?, store: WKWebsiteDataStore? = nil, profile: String? = nil) -> TypedText? {
+            guard let url, ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+                  let list = kept as? [[String: Any]] else { return nil }
+            let fields: [[String: String]] = list.prefix(20).compactMap { field in
+                guard let key = field["key"] as? String, !key.isEmpty, key.utf8.count <= 4096,
+                      let value = field["value"] as? String, !value.isEmpty, value.utf16.count <= 50_000
+                else { return nil }
+                return ["key": key, "value": value, "kind": field["kind"] as? String == "editable" ? "editable" : "box"]
+            }
+            return fields.isEmpty ? nil : TypedText(url: url, fields: fields, store: store.map { ObjectIdentifier($0) }, profile: profile)
+        }
+
+        func belongs(to store: WKWebsiteDataStore, profile: String) -> Bool {
+            self.store == ObjectIdentifier(store) && self.profile == profile
+        }
+
+        /// The same document: the page loaded again is at its address,
+        /// whatever its fragment says.
+        func matches(_ other: URL?) -> Bool {
+            guard let other else { return false }
+            var mine = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            var theirs = URLComponents(url: other, resolvingAgainstBaseURL: false)
+            mine?.fragment = nil; theirs?.fragment = nil
+            return mine != nil && mine?.url == theirs?.url
+        }
+    }
+
+    /// The page says what is typed in it now: nothing, once it was sent.
+    func heardTyped(_ kept: Any?, at url: URL?) {
+        guard !shy else { typed = nil; return }
+        typed = TypedText.from(kept, at: url, store: pageStore, profile: chromiumProfile)
+    }
+
+    /// The page's process is gone: what was typed in it, for `returnTyped`.
+    /// A tab whose page never said, or said it was sent, keeps nothing.
+    func noteTyped() {
+        guard let typed, typed.matches(address), typed.belongs(to: pageStore, profile: chromiumProfile) else { return }
+        typedToReturn = typed
+    }
+
+    /// The page is loaded again after its process ended: the words back in
+    /// their boxes (forms.js `restore`), once, if it is the same document.
+    func returnTyped() {
+        guard let back = typedToReturn else { return }
+        typedToReturn = nil
+        guard !shy, let built = builtPage, let url = built.url, back.matches(url),
+              back.belongs(to: pageStore, profile: chromiumProfile),
+              let data = try? JSONSerialization.data(withJSONObject: ["fields": back.fields, "url": url.absoluteString]),
+              let json = String(data: data, encoding: .utf8) else { return }
+        NSLog("Tab: %ld typed box(es) back after the page's process ended", back.fields.count)
+        built.runInYab("(function (state) { window.__yabForms && window.__yabForms.restore && window.__yabForms.restore(state.fields, state.url); })(\(json))")
     }
 
     /// A Chromium page has no scroll relay yet: its place is read once,
@@ -4343,7 +4461,7 @@ final class Tab: ObservableObject, Identifiable, Relaying {
     /// the address back instead: there is nothing else for it to reload.
     func reload() {
         cancelVideoOpening()
-        // ⌘R as Chromium does it: revalidated, through the site's service worker, so a
+        // As a Chromium browser's ⌘R: revalidated, through the site's service worker, so a
         // page that works offline reloads offline. ⇧⌘R is the one past both.
         if engineKind != .webKit { if !wake() { page.reload(fromOrigin: false) }; return }
         // A pin put down with ⌘W has no view left to reload; waking it is
@@ -4355,7 +4473,7 @@ final class Tab: ObservableObject, Identifiable, Relaying {
             web.reloadFromOrigin()
         }
     }
-    /// ⇧⌘R: the page again from the network, past the cache
+    /// ⇧⌘R, as in a Chromium browser: the page again from the network, past the cache
     /// (WebKit's reload from origin) and past the site's service worker,
     /// which a reload from origin still asks, so it goes first. Only the
     /// worker is waited for, a quick look. What the site left in the caches
@@ -4419,7 +4537,7 @@ final class Tab: ObservableObject, Identifiable, Relaying {
     func stop() { cancelVideoOpening(); page.stopLoading() }
     /// Straight through, every time. A page that has to be fetched again is
     /// fetched again, nothing is kept behind to make that look otherwise.
-    /// By a key the page just appears: coming in
+    /// By a key the page just appears, as in the system browser and Chrome: coming in
     /// from the side (`arrive`) answers the swipe and the buttons.
     func back(byKey: Bool = false) {
         if !hasBackHistory, builtPage?.canGoBack != true, onBackAtStart?(self) == true { return }
@@ -5129,7 +5247,7 @@ extension Tab: PageStateEvents {
                 } else if Tab.ownIcon(fresh) == nil, let mine = Favicons.shared.pageIcon(fresh), mine !== self.icon {
                     // Another page of the site, which wore an icon of its
                     // own when last seen: that one until the page names
-                    // its icons, as Chromium finds a page's in its history
+                    // its icons, as a Chromium browser finds a page's in its history
                     // at commit (Docs to Slides on docs.google.com).
                     self.icon = mine
                 }

@@ -88,6 +88,10 @@ final class Clips: ObservableObject {
         types.contains(where: secret.contains)
     }
 
+    nonisolated static func remote(_ types: [String]) -> Bool {
+        types.contains("com.apple.is-remote-clipboard")
+    }
+
     /// How long what isn't pinned is kept, and how many at most.
     static let keep: TimeInterval = 30 * 86_400
     static let most = 1000
@@ -111,7 +115,7 @@ final class Clips: ObservableObject {
             worstMs = max(worstMs, lastMs)
         }
     }
-    private var timer: Timer?
+    private var pace: ClipPace?
     /// The count the clipboard had after Fast itself put a clip back on it:
     /// that change is not a new copy.
     private var ours: Int?
@@ -142,12 +146,14 @@ final class Clips: ObservableObject {
 
     func start(for browser: Browser) {
         self.browser = browser
-        guard timer == nil else { return }
+        guard pace == nil else { return }
         load()
         // A test run may look far more often, YAB_CLIPS_EVERY seconds, so a
         // look meets a page's copy (evals/clipboard/copy_crash.sh).
         let every = Store.testing ? ProcessInfo.processInfo.environment["YAB_CLIPS_EVERY"].flatMap(Double.init) ?? 1 : 1
-        timer = Self.makeTimer(every: every) { Clips.shared.look() }
+        let pace = ClipPace(steady: Store.testing ? every : nil) { Clips.shared.look() }
+        pace.start()
+        self.pace = pace
     }
 
     /// Keep the real Foundation callback testable without starting clipboard
@@ -318,7 +324,7 @@ final class Clips: ObservableObject {
             if first == nil { first = (id, flavors) }
             everything += flavors
         }
-        guard let (id, flavors) = first, !concealed(everything) else { return nil }
+        guard let (id, flavors) = first, !concealed(everything), !remote(everything) else { return nil }
         func bytes(_ flavor: String) -> Data? {
             var data: CFData?
             guard PasteboardCopyItemFlavorData(board, id, flavor as CFString, &data) == noErr else { return nil }
@@ -355,8 +361,8 @@ final class Clips: ObservableObject {
     }
 
     /// The first item on the clipboard, read whole, or nil for nothing to
-    /// keep (none, concealed, or past `largest`).
-    private struct Read: Sendable {
+    /// keep (none, concealed, remote, or past `largest`).
+    struct Read: Sendable {
         var string: String?
         var url: String?
         var file: String?
@@ -364,9 +370,10 @@ final class Clips: ObservableObject {
         var total: Int
     }
 
-    private static func read(_ board: NSPasteboard) -> Read? {
+    static func read(_ board: NSPasteboard) -> Read? {
         guard let item = board.pasteboardItems?.first else { return nil }
-        if concealed(item.types.map(\.rawValue)) || concealed((board.types ?? []).map(\.rawValue)) { return nil }
+        let types = (item.types + (board.types ?? [])).map(\.rawValue)
+        guard !concealed(types), !remote(types) else { return nil }
         var data: [(String, Data)] = []
         var total = 0
         var tooBig = false

@@ -16,7 +16,7 @@ import WebKit
 //
 // ⌘ or the middle button, on a row or on the door itself, opens that page
 // in a new tab beside this one and leaves you here, ⇧ with it taking you
-// there, as a link does.
+// there, as a link does and as a Chromium browser's back and forward do.
 
 /// Watches the presses on the doors that list (`Door.hold`). The press is
 /// SwiftUI's button's as ever; this only reads it, from AppKit, since a
@@ -213,7 +213,7 @@ final class DoorList: ObservableObject {
     /// Between the door and the card.
     static let gap: CGFloat = 6
     /// The rows' coordinate space: the host's own, top down.
-    static let space = "door-list"
+    nonisolated static let space = "door-list"
 
     @Published private(set) var stops: [Stop] = []
     /// The row the pointer or the arrows are on.
@@ -333,8 +333,13 @@ final class DoorList: ObservableObject {
         if let row = row(at: point) { take(row) } else { lit = nil }
     }
 
+    /// That row, here, or beside when the current app event asks for it.
+    func take(_ row: Int) {
+        take(row, as: NSApp.currentEvent)
+    }
+
     /// That row, here, or beside when `event` asks for it (`Browser.beside`).
-    func take(_ row: Int, as event: NSEvent? = NSApp.currentEvent) {
+    func take(_ row: Int, as event: NSEvent?) {
         guard history == nil, row >= 0, row < stops.count, let tab, let browser else { return }
         let stop = stops[row]
         if let front = Browser.beside(event), let url = navigation?.address(stop) {
@@ -567,7 +572,7 @@ extension Browser {
     }
 
     /// Back or forward so clicked: the page that way in a new tab after
-    /// this one, which stays where it is.
+    /// this one, which stays where it is, as a Chromium browser opens it.
     func beside(back: Bool, of tab: Tab, front: Bool) {
         if let page = tab.builtPage as? ChromiumPage {
             Task { @MainActor [weak self, weak tab, weak page] in

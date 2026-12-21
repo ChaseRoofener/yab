@@ -12,17 +12,17 @@ import WebKit
 // come back exactly where it was: its history, its scroll position, and a
 // picture to show while the page is rebuilt underneath (see Tab.sleep). Four
 // hours is Chrome's Memory Saver at its middle setting, and like Memory
-// Saver the timer is off until turned on: a page put
+// Saver the timer is off until turned on (some Chromium browsers turn it on): a page put
 // down costs a wait and sometimes what it held, and a tab loaded again on
 // return is what people wrote in about. Memory running out (below) does the
-// urgent work whatever the switch says.
+// urgent work whatever the switch says, as a Chromium browser's discarding does.
 //
 // Four hours of the Mac awake, that is: a lid closed over lunch is no time
 // spent away from a tab, or every tab would go at the first look after it
 // (AwakeClock).
 //
 // A tab you keep coming back to, switched to more than fifteen times, never
-// goes on the timer (Chrome's medium setting, its TabRevisitTracker, uses the same rule):
+// goes on the timer, as in a Chromium browser's medium setting (its TabRevisitTracker):
 // a mail or a chat looked at all day is wanted awake, however long the gap
 // since the last look. Memory running short may still take it, after the
 // tabs nobody comes back to. The count goes with the tab across launches.
@@ -39,7 +39,7 @@ import WebKit
 //
 // When macOS says memory is out, critical, the heaviest page nobody is
 // looking at goes, and the next a moment later, until macOS stops saying
-// so, rather than every hidden tab at once. It
+// so, the way another browser does it, rather than every hidden tab at once. It
 // takes only what Chrome and DuckDuckGo take: never a tab seen in the last
 // ten minutes or heard in the last minute (Chrome's protection times,
 // DuckDuckGo's ten minutes), never a pin, a kept row or a site kept awake,
@@ -48,7 +48,7 @@ import WebKit
 // macOS swaps, as it does under Chrome. Memory short, "warning", puts
 // nothing down, as neither of them does: a Mac with 8 GB sits there all
 // day. macOS says the level once, as it comes, so while it is above normal
-// relief looks again every few seconds, for when it turns
+// relief looks again every few seconds, as a Chromium browser does, for when it turns
 // critical. A page that doesn't answer whether it holds a draft is taken at
 // what it said last; one stuck in a loop never answers, and was once all
 // relief waited on, minutes of memory out with nothing put down
@@ -167,13 +167,29 @@ extension Browser {
 
         // Going over to saving power puts down at once what has already
         // gone an hour unwatched, rather than at the next minute's look.
-        Thrift.watch { [weak self] on in
+        Thrift.watch(self) { [weak self] on in
             if on { self?.sleepIdle() }
         }
 
         // Pictures of sleeping tabs are for this run only: a tab brought
         // back from the last session has no page and no picture of one.
+        // Once, not with every window: another window's sleeping tabs keep theirs.
+        guard !Self.picturesCleared else { return }
+        Self.picturesCleared = true
         Tab.disk.async { try? FileManager.default.removeItem(at: Tab.pictures) }
+    }
+
+    private static var picturesCleared = false
+
+    /// The window is gone: its looks stop with it, or every closed window
+    /// leaves four timers and an ear for memory running for good.
+    func stopWatching() {
+        stoppedWatching = true
+        dozing?.invalidate(); dozing = nil
+        pressure?.cancel(); pressure = nil
+        nextLook?.cancel(); nextLook = nil
+        Thrift.unwatch(self)
+        stuck.stop()
     }
 
     /// Memory short: the heaviest tab that can sleep goes to sleep, and a
@@ -183,7 +199,7 @@ extension Browser {
     /// page to wait for.
     func relieve(assuming assumed: Int = 1) {
         // Whatever Put idle tabs to sleep says: that switch is the timer's.
-        guard !relieving else { return }
+        guard !relieving, !stoppedWatching else { return }
         let level = Pressure.level ?? assumed
         guard level > 1 else {
             passedOver = []
@@ -384,6 +400,22 @@ extension Browser {
         tab.peek?.sleep(picture: nil)
     }
 
+    /// The first window closed: it is kept, out of sight, for the Dock and
+    /// ⇧⌘T to bring back with its tabs (BrowserWindows.closed). Its pages
+    /// are told they are out of view, as a Chromium browser's pages in a hidden window
+    /// are: no drawing, no video frames decoded, timers throttled, while
+    /// each stays where it was (its place, a video's time, what was typed)
+    /// and sound playing in it plays on (T386).
+    func hideForClosedWindow() {
+        guard let window = BrowserWindows.shared.window(for: self), BrowserWindows.shared.shut(window) else { return }
+        for tab in tabs + parkedTabs { (tab.builtPage as? ChromiumPage)?.sightChanged() }
+    }
+
+    /// The first window back after a close: its pages in view again.
+    func showAfterClosedWindow() {
+        for tab in tabs + parkedTabs { (tab.builtPage as? ChromiumPage)?.sightChanged() }
+    }
+
     /// `waiving` names the reasons to stay awake the caller may set aside:
     /// a hand's (`byHand`), memory running out's (`lastToGo`), a swollen or
     /// stuck page's (`chosen`).
@@ -504,7 +536,7 @@ enum Pressure {
 /// on battery or unplugged, as the person picked (off unless they did).
 /// Chromium's Energy Saver is the same choice and the same rule
 /// (EnergySaver), so both engines start and stop saving together.
-/// macOS Low Power Mode alone starts neither, as in Chromium.
+/// macOS Low Power Mode alone starts neither, as in a Chromium browser.
 @MainActor
 enum Thrift {
     private(set) static var on = false
@@ -515,20 +547,26 @@ enum Thrift {
             ChromiumEnergySaver.tell()
         }
     }
-    private static var changed: ((Bool) -> Void)?
+    /// Everyone told of a change, each owner its own: one gone stops hearing.
+    private static var watchers: [(owner: () -> AnyObject?, changed: (Bool) -> Void)] = []
     private static var battery: CFRunLoopSource?
 
-    static func watch(_ changed: @escaping (Bool) -> Void) {
-        self.changed = changed
+    static func watch(_ owner: AnyObject, _ changed: @escaping (Bool) -> Void) {
+        watchers.removeAll { $0.owner() == nil || $0.owner() === owner }
+        watchers.append(({ [weak owner] in owner }, changed))
         // Every change to any power source, a percent gone, a cable in or
-        // out, delivered on the main run loop.
-        if let source = IOPSNotificationCreateRunLoopSource({ _ in
+        // out, delivered on the main run loop. One source for every watcher.
+        if battery == nil, let source = IOPSNotificationCreateRunLoopSource({ _ in
             MainActor.assumeIsolated { Thrift.look() }
         }, nil)?.takeRetainedValue() {
             CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
             battery = source
         }
         look()
+    }
+
+    static func unwatch(_ owner: AnyObject) {
+        watchers.removeAll { $0.owner() == nil || $0.owner() === owner }
     }
 
     static func look() {
@@ -541,7 +579,7 @@ enum Thrift {
         }
         guard now != on else { return }
         on = now
-        changed?(now)
+        for watcher in watchers where watcher.owner() != nil { watcher.changed(now) }
     }
 }
 

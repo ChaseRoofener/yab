@@ -6,7 +6,7 @@ import SwiftUI
 // the right of the column's foot, or after the traffic lights with the tabs
 // on top. The window's color already says which space it is; the capsule
 // names it, and opens the tray (SpaceTray) that lists them all and makes a
-// new one. ⌃1 to ⌃9 and two
+// new one, the way the earlier app's Bump opens its choices. ⌃1 to ⌃9 and two
 // fingers sideways switch without it: only its word changes.
 //
 // The column's foot no longer wears it: there the spaces stand in a row of
@@ -432,8 +432,8 @@ enum GrayMark {
 
     /// How light the ink of a gray mark stands, on light ground and dark,
     /// once it is too near the ground's to see at half strength.
-    static let onLight = 0.45
-    static let onDark = 0.6
+    nonisolated static let onLight = 0.45
+    nonisolated static let onDark = 0.6
 
     static func image(_ icon: String, size: CGFloat, dark: Bool = false) -> NSImage {
         let key = "\(size)|\(dark)|\(icon)"
@@ -620,7 +620,8 @@ enum FootPlusMenu {
 
 /// The space the capsule is drawn for, a frame behind the one on screen:
 /// a switch lays out the whole row of tabs on the frame it happens, and a
-/// curve started then spends itself with nothing drawn. The strip's tabs start after the capsule, so
+/// curve started then spends itself with nothing drawn (the earlier app's period
+/// pill waits the same way). The strip's tabs start after the capsule, so
 /// they take their place from this too, and move with it.
 @MainActor
 final class SpaceShown: ObservableObject {
@@ -641,7 +642,7 @@ final class SpaceShown: ObservableObject {
         // The strip's rows and capsule turn in this pass (StripTurns).
         if id != next, !now, let id { StripTurns.shared.begin(from: id, start: handoff) }
         handoff = 0
-        let move = { [self] in
+        let move: @MainActor @Sendable () -> Void = { [self] in
             if id != next {
                 id = next
                 if arrives { arrivals += 1 }
@@ -685,7 +686,7 @@ final class StripTurns: ObservableObject {
 /// Held against one edge, the column's right or the strip's left: that edge
 /// and the chevron beside it never move. A change of space opens or closes
 /// the difference between two names at the other edge, on an ease with no
-/// bounce: the width is
+/// bounce, as the earlier app's period pill does (its cca38bf): the width is
 /// animated over the press's scale, never under it, since a width animated
 /// under a geometry effect is drawn from the wrong edge; the chevron is laid
 /// against the capsule's own edge, not after the words, so no word can push
@@ -884,7 +885,7 @@ struct SpaceCapsule: View {
     /// The emoji and the name, in the room between the capsule's leading
     /// edge and the chevron, clipped there. ⌃N, a pick: the new ones come in
     /// from the side the space lies on as the old go out the other, 8
-    /// points, in the switch's beat, as the rows do by 24.
+    /// points, in the switch's beat, as the rows do by 24 (a wallet app's ex-22).
     /// Two fingers: the two spaces' words one behind the other, slid as far
     /// as the fingers.
     private func words(_ space: Space, width: CGFloat) -> some View {
@@ -1025,7 +1026,7 @@ private struct StripCarousel<Label: View>: View {
     let to: Space
     let way: Int
     let progress: CGFloat
-    let label: (Space) -> Label
+    let label: @MainActor (Space) -> Label
 
     var body: some View {
         let p = min(1, max(0, progress))

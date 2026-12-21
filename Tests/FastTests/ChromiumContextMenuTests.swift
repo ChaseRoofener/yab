@@ -39,13 +39,22 @@ struct ChromiumContextMenuTests {
     @Test func linkRowsMatchWebKitIdentifiersAndCopyTheUnfilteredAddress() throws {
         let c = try context(["link": .string("https://example.org/a"), "unfilteredLink": .string("https://example.org/a#raw")])
         let menu = rows(c)
-        #expect(ids(menu) == ["WKMenuItemIdentifierOpenLinkInNewWindow", "YabOpenLinkInSplitView", "WKMenuItemIdentifierOpenLink",
-                              "WKMenuItemIdentifierDownloadLinkedFile", "WKMenuItemIdentifierCopyLink", "WKMenuItemIdentifierShareMenu"])
-        #expect(menu[4]?.action == .copy("https://example.org/a#raw"))
+        #expect(ids(menu) == ["WKMenuItemIdentifierOpenLinkInNewWindow", "YabOpenLinkInSplitView", "YabOpenLinkInPrivateWindow",
+                              "WKMenuItemIdentifierOpenLink", "WKMenuItemIdentifierDownloadLinkedFile", "WKMenuItemIdentifierCopyLink",
+                              "WKMenuItemIdentifierShareMenu"])
+        #expect(menu[5]?.action == .copy("https://example.org/a#raw"))
         #expect(menu[0]?.action == .openTab(URL(string: "https://example.org/a")!))
         // What ⌥-click on the link does, as Arc's menu had it (feedback #1900).
         #expect(menu[1]?.title == "Open in Split View")
         #expect(menu[1]?.action == .openSplit(URL(string: "https://example.org/a")!))
+        #expect(menu[2]?.title == "Open Link in Private Window")
+        #expect(menu[2]?.action == .openPrivate(URL(string: "https://example.org/a")!))
+    }
+
+    @Test func privateTabsOfferNoPrivateWindowRow() throws {
+        let c = try context(["link": .string("https://example.org/a")])
+        let menu = ChromiumMenuRow.rows(for: c, searchName: "Kagi", canGoBack: false, canGoForward: false, askable: false, privateLink: false)
+        #expect(!ids(menu).contains("YabOpenLinkInPrivateWindow"))
     }
 
     @Test func mailtoLinkCopiesTheAddressAndOpensNoTab() throws {
@@ -91,13 +100,34 @@ struct ChromiumContextMenuTests {
     @Test func aWebPageOffersCaptureAndHideAsWebKitsDoes() throws {
         let plain = ChromiumMenuRow.rows(for: try context(["devToolsFrontend": .bool(false)]), searchName: "Kagi", canGoBack: false,
                                          canGoForward: false, askable: true, website: true)
-        #expect(ids(plain).suffix(3) == ["YabCapturePage", "YabHideElement", "WKMenuItemIdentifierInspectElement"])
+        #expect(ids(plain).suffix(4) == ["YabCapturePage", "YabHideElement", "YabViewPageSource", "WKMenuItemIdentifierInspectElement"])
         let link = ChromiumMenuRow.rows(for: try context(["devToolsFrontend": .bool(false), "link": .string("https://example.org/")]),
                                         searchName: "Kagi", canGoBack: false, canGoForward: false, askable: true, website: true)
         #expect(!ids(link).contains("YabCapturePage") && ids(link).contains("YabHideElement"))
         let frontend = ChromiumMenuRow.rows(for: try context([:]), searchName: "Kagi", canGoBack: false, canGoForward: false,
                                             askable: true, website: true)
         #expect(!ids(frontend).contains("YabHideElement"))
+    }
+
+    @Test func viewPageSourceIsThePlainWebPagesRowBeforeInspect() throws {
+        let page = { (fields: [String: JSONValue], website: Bool) in
+            ChromiumMenuRow.rows(for: try self.context(fields.merging(["devToolsFrontend": .bool(false)]) { $1 }),
+                                 searchName: "Kagi", canGoBack: false, canGoForward: false, askable: true, website: website)
+        }
+        let plain = try page([:], true)
+        let row = try #require(plain.first { $0?.id == "YabViewPageSource" } ?? nil)
+        #expect(row.title == "View Page Source")
+        #expect(row.action == .viewSource)
+        #expect(ids(plain).suffix(2) == ["YabViewPageSource", "WKMenuItemIdentifierInspectElement"])
+        // Chrome's link, selection and field menus have no such row, nor a
+        // page that isn't a site's, nor DevTools' own frontend.
+        #expect(!ids(try page(["link": .string("https://example.org/")], true)).contains("YabViewPageSource"))
+        #expect(!ids(try page(["selection": .string("some words here")], true)).contains("YabViewPageSource"))
+        #expect(!ids(try page(["editable": .bool(true)], true)).contains("YabViewPageSource"))
+        #expect(!ids(try page([:], false)).contains("YabViewPageSource"))
+        let frontend = ChromiumMenuRow.rows(for: try context([:]), searchName: "Kagi", canGoBack: false, canGoForward: false,
+                                            askable: true, website: true)
+        #expect(!ids(frontend).contains("YabViewPageSource"))
     }
 
     @Test func aVideoSavesThroughYabsOwnRoute() throws {
@@ -173,8 +203,8 @@ struct ChromiumContextMenuTests {
         let c = try context(["link": .string("https://example.org/"), "source": .string("https://cdn.example/p.png"),
                              "media": .number(1), "hasImage": .bool(true)])
         let menu = ids(rows(c))
-        // The link's six rows, Open in Split View among them, then the image's.
-        #expect(menu.firstIndex(of: "-") == 6)
+        // The link's seven rows, Open in Split View and Open Link in Private Window among them, then the image's.
+        #expect(menu.firstIndex(of: "-") == 7)
         #expect(menu.contains("WKMenuItemIdentifierCopyLink") && menu.contains("WKMenuItemIdentifierCopyImage"))
     }
 

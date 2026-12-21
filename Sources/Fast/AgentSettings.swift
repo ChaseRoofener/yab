@@ -5,8 +5,8 @@ import SwiftUI
 // Settings › Agents: Claude Code and Codex, connected to yab, and what they
 // may do once they are.
 //
-// Until one is connected the page is a way in, in the middle of the pane
-// (AgentsIntro): the agents on this Mac first,
+// Until one is connected the page is a way in, in the middle of the pane, as
+// The earlier app connects Spotify (AgentsIntro): the agents on this Mac first,
 // one button. Connect signs the CLI in to your plan in a tab of yours and
 // puts yab where it looks (AgentSetup: the skill, the tools, the command and
 // its PATH line), and then shows how to ask for it once (AgentsTry). After
@@ -284,7 +284,7 @@ struct AgentsPage: View {
         guard sync.on else { return "Needs Sync." }
         let names = sync.assistantAnswerers.map(\.name)
         guard !names.isEmpty else { return "Questions to pay, send or upload also go to your iPhone or another Mac in Sync." }
-        return "Questions to pay, send or upload also go to \(ListFormatter.localizedString(byJoining: names))."
+        return "Questions to pay, send or upload also go to \(ListFormatter.englishString(byJoining: names))."
     }
 
     /// This month's spending once there is some, else what the threshold means.
@@ -468,8 +468,8 @@ final class AgentSetupModel: ObservableObject {
 
     private var geminiChanges: AnyCancellable?
 
-    init(status: AgentSetup.Status = AgentSetup.status(), consent: ProviderConsent = .shared) {
-        self.consent = consent
+    init(status: AgentSetup.Status = AgentSetup.status(), consent: ProviderConsent? = nil) {
+        self.consent = consent ?? .shared
         self.status = status
         geminiChanges = GeminiAccount.shared.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()

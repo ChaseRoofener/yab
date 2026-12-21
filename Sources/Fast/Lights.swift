@@ -658,6 +658,20 @@ enum EdgeReach {
         point.x >= 0 && point.y >= 0 && point.y <= height
     }
 
+    /// Whether the pointer is looked at for a window. Always for the one in
+    /// front. For one behind another app's, only while the pointer is over
+    /// it with nothing covering it there: `top` is the number of the
+    /// topmost window under the pointer and `own` the window's number and
+    /// its child windows'. Both are asked only once the pointer is inside
+    /// the window's frame, so a window behind costs the window server
+    /// nothing while the pointer is elsewhere.
+    static func watches(front: Bool, onScreen: Bool, frame: CGRect, pointer: CGPoint,
+                        top: @autoclosure () -> Int, own: @autoclosure () -> Set<Int>) -> Bool {
+        if front { return true }
+        guard onScreen, frame.contains(pointer) else { return false }
+        return own().contains(top())
+    }
+
     /// The pointer reached the left edge: on it, or gone out past it since
     /// the last look, through the edge itself and not over the top or the
     /// bottom. Coming in from outside is not reaching it.
@@ -682,8 +696,19 @@ enum EdgeReach {
         return past && point.x < 0 && point.y >= 0 && point.y <= height
     }
 
+    /// The pointer is out past the edge over another window: one tiled
+    /// beside this window, another app's or another of Yab's (#1024). That
+    /// is not the edge, and a rest there brings nothing. Empty desktop out
+    /// there still is: no window under the pointer (`top` 0), or one that
+    /// is not an app's ordinary window, the desktop's own. `top` is the
+    /// number of the topmost window under the pointer and `own` the
+    /// window's number and its child windows'.
+    static func covered(top: Int, own: Set<Int>, ordinary: (Int) -> Bool) -> Bool {
+        top != 0 && !own.contains(top) && ordinary(top)
+    }
+
     /// The pointer has left the window for another display: outside the
-    /// window and off the screen the window is on, in screen space (a tester's
+    /// window and off the screen the window is on, in screen space (Erik's
     /// report, 2026-10-13). With a display arranged beside the window's
     /// edge, going out past the edge is going over to that display, not
     /// reaching the edge: it brings nothing, and lets a card go. Out past
@@ -831,11 +856,17 @@ enum TopReach {
 /// out as a card, and the title bar stays put away.
 @MainActor
 final class Brim {
-    private static var kept: [ObjectIdentifier: Brim] = [:]
+    /// Each window's Brim is held by the window: it goes with the window,
+    /// and a window made later at a freed one's address has none (#1046).
+    private static var key: UInt8 = 0
+
+    private static func of(_ window: NSWindow) -> Brim? {
+        objc_getAssociatedObject(window, &key) as? Brim
+    }
 
     static func keep(_ window: NSWindow, for browser: Browser) {
-        guard kept[ObjectIdentifier(window)] == nil else { return }
-        kept[ObjectIdentifier(window)] = Brim(window, browser: browser)
+        guard of(window) == nil else { return }
+        objc_setAssociatedObject(window, &key, Brim(window, browser: browser), .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
     }
 
     /// The window is in macOS's move into full screen or out of it, from
@@ -849,7 +880,7 @@ final class Brim {
     /// (register 1089).
     static func inFullScreenMove(_ window: NSWindow?) -> Bool {
         guard let window else { return false }
-        return kept[ObjectIdentifier(window)]?.moving == true
+        return of(window)?.moving == true
     }
 
     private var moving = false {
@@ -913,6 +944,7 @@ final class Brim {
     /// Where the pointer was at the last look, from the window's top left.
     private var lastPointer: CGPoint?
     private var keeping: Set<AnyCancellable> = []
+    private var heard: [NSObjectProtocol] = []
     /// Where the bench says the pointer is, in screen space, in place of
     /// the real one: a probe drives the edge without taking the Mac's
     /// pointer (Bench, "edge").
@@ -930,7 +962,12 @@ final class Brim {
     /// A press where the bench's pointer is, as a click there would be.
     static func benchPress(in window: NSWindow) {
         guard let pointer = benchPointer else { return }
-        kept[ObjectIdentifier(window)]?.pressed(at: pointer)
+        of(window)?.pressed(at: pointer)
+    }
+
+    /// A look at the bench's pointer now, as a move or a tick would take.
+    static func benchLook(in window: NSWindow) {
+        of(window)?.moved()
     }
 
     private init(_ window: NSWindow, browser: Browser) {
@@ -943,39 +980,47 @@ final class Brim {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _, _, _, _ in AppKitMainThread.sync { self?.rewatch(); self?.light() } }
             .store(in: &keeping)
-        // Menus are heard as they open and close, on the spot: while one is
-        // open the main queue is the menu's.
-        center.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: nil) { [weak self] _ in
-            AppKitMainThread.sync { self?.menuOpen = true }
-        }
-        center.addObserver(forName: NSMenu.didEndTrackingNotification, object: nil, queue: nil) { [weak self] _ in
-            AppKitMainThread.sync { self?.menuOpen = false }
-        }
-        center.addObserver(forName: NSWindow.willEnterFullScreenNotification, object: window, queue: .main) { [weak self] _ in
-            AppKitMainThread.sync { self?.entering() }
-        }
-        center.addObserver(forName: NSWindow.didEnterFullScreenNotification, object: window, queue: .main) { [weak self] _ in
-            AppKitMainThread.sync { self?.settled() }
-        }
-        center.addObserver(forName: NSWindow.willExitFullScreenNotification, object: window, queue: .main) { [weak self] _ in
-            AppKitMainThread.sync { self?.leaving() }
-        }
-        center.addObserver(forName: NSWindow.didExitFullScreenNotification, object: window, queue: .main) { [weak self] _ in
-            AppKitMainThread.sync { self?.settled() }
-        }
-        // macOS gives the window its new size inside the move, where the
-        // picture at that size is taken, and SwiftUI would lay the window
-        // out at its next turn, after it: the page was given its size too
-        // late to hold the picture back, and the move showed it at the old.
-        // Laid out on the spot, the page has its size while macOS waits.
-        // Posted synchronously, so `queue: nil`.
-        center.addObserver(forName: NSWindow.didResizeNotification, object: window, queue: nil) { [weak self] note in
-            AppKitMainThread.sync {
-                guard let self, self.moving, let window = note.object as? NSWindow else { return }
-                window.contentView?.layoutSubtreeIfNeeded()
-            }
-        }
+        heard = [
+            // Menus are heard as they open and close, on the spot: while one
+            // is open the main queue is the menu's.
+            center.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: nil) { [weak self] _ in
+                AppKitMainThread.sync { self?.menuOpen = true }
+            },
+            center.addObserver(forName: NSMenu.didEndTrackingNotification, object: nil, queue: nil) { [weak self] _ in
+                AppKitMainThread.sync { self?.menuOpen = false }
+            },
+            center.addObserver(forName: NSWindow.willEnterFullScreenNotification, object: window, queue: .main) { [weak self] _ in
+                AppKitMainThread.sync { self?.entering() }
+            },
+            center.addObserver(forName: NSWindow.didEnterFullScreenNotification, object: window, queue: .main) { [weak self] _ in
+                AppKitMainThread.sync { self?.settled() }
+            },
+            center.addObserver(forName: NSWindow.willExitFullScreenNotification, object: window, queue: .main) { [weak self] _ in
+                AppKitMainThread.sync { self?.leaving() }
+            },
+            center.addObserver(forName: NSWindow.didExitFullScreenNotification, object: window, queue: .main) { [weak self] _ in
+                AppKitMainThread.sync { self?.settled() }
+            },
+            // macOS gives the window its new size inside the move, where the
+            // picture at that size is taken, and SwiftUI would lay the window
+            // out at its next turn, after it: the page was given its size too
+            // late to hold the picture back, and the move showed it at the
+            // old. Laid out on the spot, the page has its size while macOS
+            // waits. Posted synchronously, so `queue: nil`.
+            center.addObserver(forName: NSWindow.didResizeNotification, object: window, queue: nil) { [weak self] note in
+                AppKitMainThread.sync {
+                    guard let self, self.moving, let window = note.object as? NSWindow else { return }
+                    window.contentView?.layoutSubtreeIfNeeded()
+                }
+            },
+        ]
         if window.styleMask.contains(.fullScreen) { entering(); settled() }
+    }
+
+    /// Let go as its window is freed, so nothing here touches the window.
+    isolated deinit {
+        heard.forEach(NotificationCenter.default.removeObserver)
+        stopWatching()
     }
 
     /// In and out of full screen the layout changes in one step, with no
@@ -1113,6 +1158,38 @@ final class Brim {
         restLook = nil
     }
 
+    /// The number of the topmost window under a point on the screen, any
+    /// app's.
+    private static func top(under pointer: NSPoint) -> Int {
+        NSWindow.windowNumber(at: pointer, belowWindowWithWindowNumber: 0)
+    }
+
+    /// The window's number and its child windows', as the window server
+    /// numbers them.
+    private static func own(_ window: NSWindow) -> Set<Int> {
+        Set(([window] + (window.childWindows ?? [])).map(\.windowNumber))
+    }
+
+    /// Whether a window is an app's ordinary one, at the level documents
+    /// and browsers are, and not the desktop's or one floating above.
+    private static func ordinary(_ number: Int) -> Bool {
+        guard number > 0,
+              let info = (CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(number)) as? [[String: Any]])?.first,
+              let layer = info[kCGWindowLayer as String] as? Int else { return false }
+        return layer == Int(CGWindowLevelForKey(.normalWindow))
+    }
+
+    /// The pointer is on another window and this one is not in front: the
+    /// column and the strip it had out over the page go back, unless
+    /// something hangs from them or a button is held, a drag on its way
+    /// out. In full screen the strip's reveal is AppKit's, left to it.
+    private func letGo(behind browser: Browser) {
+        guard NSEvent.pressedMouseButtons == 0 else { return }
+        if browser.sidePeek, !columnHeld(browser) { Self.bring(browser, out: false) }
+        if !browser.fullScreen, browser.stripPeek, !stripHeld(browser) { Self.bringStrip(browser, out: false) }
+        if browser.headOut { browser.moveHead(out: false) }
+    }
+
     /// A press in the lights' corner keeps it quiet for a moment: the button
     /// there was clicked, and what comes up under the pointer is the page.
     /// With the strip put away, a press anywhere near the top does the same
@@ -1155,11 +1232,28 @@ final class Brim {
         // nothing.
         let last = lastPointer
         lastPointer = nil
-        guard let window, let browser, browser.active?.immersed != true,
-              window.isKeyWindow || window.isMainWindow || Brim.benchFront else { cancelRest(); return }
+        guard let window, let browser, browser.active?.immersed != true else { cancelRest(); return }
+        let pointer = Brim.benchPointer ?? NSEvent.mouseLocation
+        // A window behind another app's has the pointer too while the
+        // pointer is over it: its column comes out at its edge with no
+        // click to bring the window forward first (#786). With the pointer
+        // on some other window nothing here is looked at, so what this
+        // window had out goes: nothing else would put it away again.
+        let front = window.isKeyWindow || window.isMainWindow || Brim.benchFront
+        guard EdgeReach.watches(front: front, onScreen: window.isVisible && window.occlusionState.contains(.visible),
+                                frame: window.frame, pointer: pointer, top: Brim.top(under: pointer),
+                                own: Brim.own(window)) else {
+            cancelRest()
+            // A rest at the top edge from before counts for nothing when
+            // the pointer comes back to it: the strip waits a whole rest.
+            stripResting = nil
+            stripLook?.cancel()
+            stripLook = nil
+            letGo(behind: browser)
+            return
+        }
         let full = browser.fullScreen
         guard full || (browser.prefs.sidebar && browser.prefs.sideShut) || browser.headBand || browser.stripAway else { cancelRest(); return }
-        let pointer = Brim.benchPointer ?? NSEvent.mouseLocation
         let frame = window.frame
         let fromTop = frame.maxY - pointer.y
         // From the edge the column comes out of.
@@ -1171,7 +1265,7 @@ final class Brim {
 
         // The band with the lights above the page, beside a column on the
         // right (HeadBand): out once the pointer has rested in the seam
-        // above the page, in a little after it has left the
+        // above the page, as some browsers do, in a little after it has left the
         // band, or the window's top on the way to the menu bar. Held, it
         // stays as it is: that is the window being dragged by it.
         if browser.headBand {
@@ -1330,7 +1424,13 @@ final class Brim {
                 } else if EdgeReach.wall(here, last: last, height: frame.height) {
                     past = true
                 }
-                let edge = !away && EdgeReach.at(here, past: past, height: frame.height)
+                var edge = !away && EdgeReach.at(here, past: past, height: frame.height)
+                // Out past the edge over a window beside this one: not the
+                // edge (#1024). The window server is asked only then.
+                if edge, !over, EdgeReach.covered(top: Brim.top(under: pointer), own: Brim.own(window), ordinary: Brim.ordinary) {
+                    edge = false
+                    past = false
+                }
                 let now = CACurrentMediaTime()
                 let rest = belowMenu ? EdgeReach.rest(edge: edge) : nil
                 let before = dwell.until
@@ -1457,12 +1557,12 @@ final class Brim {
 
     /// What holds the strip out, for the bench: "" for nothing.
     static func benchHeld(in window: NSWindow, _ browser: Browser) -> String {
-        kept[ObjectIdentifier(window)]?.stripHolder(browser) ?? ""
+        of(window)?.stripHolder(browser) ?? ""
     }
 
     /// And the column.
     static func benchColumnHeld(in window: NSWindow, _ browser: Browser) -> String {
-        kept[ObjectIdentifier(window)]?.columnHolder(browser) ?? ""
+        of(window)?.columnHolder(browser) ?? ""
     }
 
     /// The strip put away brought out over the page, or let go back up past

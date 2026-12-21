@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-// Picking a model: a list in the middle of the
+// Picking a model, as a launcher's AI picks one: a list in the middle of the
 // window, its search on top, the models you used last, then each plan
 // under a head that says how much of it is used; beside it, what the model
 // under the pointer is. The one in use comes up chosen, ↩ takes it, ← →
@@ -19,6 +19,31 @@ struct ModelPickerRequest: Identifiable {
     /// Words already in its search as it opens.
     var query = ""
     var pick: (ModelChoice) -> Void
+}
+
+/// The effort the picker offers as you move through its list: one effort
+/// that follows you from model to model, by keys or by pointer, as the
+/// Settings field keeps it when its model changes (ModelField). A model
+/// that doesn't take it says Auto, and ↩ takes Auto there, so the row
+/// always says what a pick would get.
+struct PickerEffort: Equatable {
+    /// Picked with ← →, or the one in use as the picker opened; nil is Auto.
+    var picked: String?
+
+    /// What the row under the pointer says, and what ↩ takes on it.
+    func on(_ model: AgentModel) -> String? {
+        guard let picked, model.efforts.contains(picked) else { return nil }
+        return picked
+    }
+
+    /// ← → : the next effort the model takes, from the one it says now,
+    /// Auto first.
+    mutating func turn(_ model: AgentModel, by: Int) {
+        guard !model.efforts.isEmpty else { return }
+        let steps: [String?] = [nil] + model.efforts.map(Optional.some)
+        let at = steps.firstIndex(of: on(model)) ?? 0
+        picked = steps[max(0, min(steps.count - 1, at + by))]
+    }
 }
 
 struct ModelPickerLayer: View {
@@ -48,7 +73,7 @@ private struct ModelPicker: View {
     @ObservedObject private var accounts = PlanAccounts.shared
     @State private var query = ""
     @State private var spot = 0
-    @State private var effort: String?
+    @State private var effort = PickerEffort()
     @State private var info = ModelPicker.infoShown
     /// Where the list scrolls to: the row the keys moved to, or the one in
     /// use as it opens; never the one under the pointer.
@@ -104,7 +129,7 @@ private struct ModelPicker: View {
         if request.offersMac { every.append(AgentModels.mac) }
         for cli in request.clis { every += shown(AgentPlan.of(cli)?.models ?? []) }
         if words.isEmpty {
-            let recent = ModelPicker.recent.compactMap { id in every.first { $0.id == id } }.prefix(3)
+            let recent = ModelPicker.recent.compactMap { id in every.first { $0.id == id && ModelPicker.away($0.cli) == nil } }.prefix(3)
             if !recent.isEmpty {
                 out.append(.head("Recently Used", cli: nil))
                 out += recent.map { .model($0, recent: true) }
@@ -119,6 +144,9 @@ private struct ModelPicker: View {
             out.append(.head(ModelPicker.planName(cli), cli: cli))
             if !AgentModels.here(cli) {
                 out.append(.note("Connect \(AgentModels.agentName(cli)) in Settings › AI › Models to use these."))
+            } else if let away = ModelPicker.away(cli) {
+                // Signed out or out of room: said here, not after you send.
+                out.append(.note(away))
             } else if models.isEmpty {
                 out.append(.note(ModelField.emptyWords(cli, allHidden: false)))
             } else {
@@ -166,7 +194,7 @@ private struct ModelPicker: View {
                 spot = ids.firstIndex(of: "m:" + chosen.id) ?? ids.firstIndex(of: "r:" + chosen.id) ?? 0
             }
             scrollTo = spotLineID.map { "open:" + $0 }
-            effort = request.choice.effort
+            effort = PickerEffort(picked: request.choice.effort)
             if !request.query.isEmpty { query = request.query }
         }
         .onChange(of: query) { _, _ in spot = 0 }
@@ -216,7 +244,7 @@ private struct ModelPicker: View {
                                 let hot = spotLineID == line.id
                                 ModelPickerRow(model: model, chosen: isChosen(model), hot: hot,
                                                dim: model.cli != "mac" && !accounts.hasRoom(model.cli),
-                                               effort: hot ? effort : nil) {
+                                               effort: hot ? effort.on(model) : nil) {
                                     spot = modelIndex(of: line)
                                     take()
                                 }
@@ -273,21 +301,18 @@ private struct ModelPicker: View {
         let count = modelLineIDs.count
         guard count > 0 else { return }
         spot = (spot + by + count) % count
-        effort = nil
         scrollTo = spotLineID
     }
 
     /// ← → : the effort of the model under the pointer, Auto first.
     private func turn(_ by: Int) {
-        guard let model = current, !model.efforts.isEmpty else { return }
-        let steps: [String?] = [nil] + model.efforts.map(Optional.some)
-        let at = steps.firstIndex(of: effort) ?? 0
-        effort = steps[max(0, min(steps.count - 1, at + by))]
+        guard let model = current else { return }
+        effort.turn(model, by: by)
     }
 
     private func take() {
         guard let model = current else { return }
-        let choice = ModelChoice(cli: model.cli, model: model.model.isEmpty ? nil : model.model, effort: model.efforts.contains(effort ?? "") ? effort : nil)
+        let choice = ModelChoice(cli: model.cli, model: model.model.isEmpty ? nil : model.model, effort: effort.on(model))
         ModelPicker.used(model)
         browser.modelPicker = nil
         request.pick(choice)
@@ -309,6 +334,16 @@ private struct ModelPicker: View {
         var list = recent.filter { $0 != model.id }
         list.insert(model.id, at: 0)
         Store.settings.set(Array(list.prefix(6)), forKey: "models.recent")
+    }
+
+    /// Why a plan's models can't take a message now, or nil when they can:
+    /// every account signed out, or out of room until a time.
+    static func away(_ cli: String, now: Date = Date()) -> String? {
+        guard cli == "claude" || cli == "codex" else { return nil }
+        let accounts = PlanAccounts.shared
+        if accounts.allSignedOut(cli) { return "Signed out. Sign in again in Settings › AI › Models to use these." }
+        guard !accounts.hasRoom(cli) else { return nil }
+        return accounts.roomAgain(cli, now: now).map { "Out of room until " + PlanAccounts.when($0, now: now) + "." } ?? "Out of room for now."
     }
 
     /// "Claude Subscription", as the plan is named in Settings.
@@ -372,7 +407,7 @@ struct ModelPlanHead: View {
         .padding(.bottom, 4)
     }
 
-    /// "Max · sam@42nd.dev": its plan and who it is signed in as.
+    /// "Max · sam@2labs.test": its plan and who it is signed in as.
     @MainActor static func who(_ account: PlanAccount) -> String? {
         let plan = account.plan.map { PlanAccounts.tier(account.cli, $0) }
         let parts = [plan, account.email].compactMap { $0 }
@@ -399,14 +434,15 @@ private struct PlanRoom: View {
         let used = accounts.fullest(account.id)
         let out = accounts.out(account.id)
         let tint: Color = out ? ButtonCSS.danger : (used ?? 0) >= 0.9 ? Color.orange : Palette.muted
+        let away = accounts.signedOut.contains(account.id)
         Button { open.toggle() } label: {
             HStack(spacing: 8) {
                 // Cursor never says its usage: where to see it, not "yet".
-                Text(ModelPlanHead.words(account.id) ?? (account.cli == "cursor" ? "Usage on cursor.com" : "No usage yet"))
-                    .foregroundStyle(used == nil ? Palette.faint : tint)
+                Text(away ? "Signed out" : ModelPlanHead.words(account.id) ?? (account.cli == "cursor" ? "Usage on cursor.com" : "No usage yet"))
+                    .foregroundStyle(away || used == nil ? Palette.faint : tint)
                     .monospacedDigit()
                     .fixedSize(horizontal: true, vertical: false)
-                if let used {
+                if let used, !away {
                     Capsule().fill(Palette.ink.opacity(0.1))
                         .frame(width: 40, height: 4)
                         .overlay(alignment: .leading) {
@@ -602,7 +638,7 @@ struct PickerSearch: NSViewRepresentable {
 
     /// Takes the keyboard as soon as it is in a window, and again when that
     /// window becomes key, so the first letter typed after the picker opens
-    /// lands in it. SwiftUI makes the field before
+    /// lands in it, as a launcher's search does. SwiftUI makes the field before
     /// it is in a window, and a list's own window is made key after its
     /// field is made, so a single try at making it can miss.
     final class Field: NSSearchField {

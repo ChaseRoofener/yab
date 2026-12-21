@@ -26,7 +26,7 @@ import SwiftUI
 // looked, the folder and its tabs go (Agents.putAway), but never a tab you
 // haven't come to yet. A tab you drag above the folder is yours from then on.
 //
-// Under it, subagents (the `subagent` and
+// Under it, subagents as an agent browser runs them (the `subagent` and
 // `subagent_wait` tools): a child session per objective, at most eight at
 // once, each in its own tabs, told to conclude within the time its task
 // gave it (twenty minutes unless it said otherwise) and stopped soon after, never asking the user anything, its report handed to
@@ -250,7 +250,7 @@ extension Agents {
     /// opened, the one in front of you too. Done is finished with them;
     /// ⌥ is the way to keep them.
     func leftovers(_ id: String) -> [Tab] {
-        guard let browser else { return [] }
+        guard let browser = liveBrowsingWindow(of: id) else { return [] }
         return leftovers(id, among: browser.tabs)
     }
 
@@ -261,13 +261,26 @@ extension Agents {
         return tabs.filter { $0.agent != nil && self.root(of: $0.agent) == root }
     }
 
+    /// Done follows a task's recorded browsing window. Without one, the
+    /// same task can have tabs in several windows. Only a private chat
+    /// needs to look elsewhere, since its work tabs open in a normal window.
+    func tabBrowser(of id: String, from browser: Browser) -> Browser {
+        if let origin = browsingWindow(of: id) { return BrowserWindows.shared.live(origin) }
+        guard browser.windowPurpose == .privateOnly else { return browser }
+        if let holder = BrowserWindows.shared.browsers.first(where: { $0.windowPurpose != .privateOnly && !leftovers(id, among: $0.tabs).isEmpty }) {
+            return holder
+        }
+        return self.browser.map { BrowserWindows.shared.live($0) } ?? browser
+    }
+
     /// Done, pressed in a finished task's chat: the column goes, and the
     /// task's tabs with it unless ⌥ keeps them. Kept, a tab you were
     /// driving is handed back: there is nobody left to hand it to.
     func finish(_ id: String, in browser: Browser, keepingTabs: Bool) {
-        let tabs = leftovers(id, among: browser.tabs)
+        let host = tabBrowser(of: id, from: browser)
+        let tabs = leftovers(id, among: host.tabs)
         for tab in tabs { AgentFeed.shared.handBack(tab) }
-        if !keepingTabs { browser.close(tabs) }
+        if !keepingTabs { host.close(tabs) }
         browser.moveChat(open: false)
     }
 
@@ -1215,25 +1228,44 @@ final class Folders: ObservableObject {
         let keepable = !shut && (held.keepable || (task && held.bench && held.pin == nil && !held.shy && !held.isBlank))
             && !(task && Agents.shared.sealed(held))
 
-        // Over one of your folders, shut, as the rows are drawn now: into
-        // it, and nothing moves, so the folder stays under the hand.
+        // Over one of your folders, shut, as the rows are drawn now: its
+        // middle takes the tab in, and nothing moves, so the folder stays
+        // under the hand. Its top and bottom put it just above or below the
+        // folder's run, as Arc's line between two folders, so a tab can go
+        // between two shut ones (#737), as a carried folder can (#1981).
+        var only: (index: Int, nest: UUID?)?
         if keepable, folders.contains(where: { folder in folder.nest.map { (!$0.open || folder.members.isEmpty) && $0 !== held.nest } ?? false }) {
             let shown = current ?? Landing(index: from, slot: now, kept: held.kept, nest: held.nest?.id)
             var order = rest
             order.insert(held, at: min(max(0, shown.index), order.count))
             let heads = slots(order, out: shown.out ? held.id : nil, joined: joined, held: held.id, as: shown.guise).folders
+            let kept = rest.prefix(while: \.kept)
             for folder in folders {
                 guard let nest = folder.nest, !nest.open || folder.members.isEmpty, nest !== held.nest, let head = heads[folder.id] else { continue }
-                // Anywhere over its row: the rows around it would otherwise
-                // make way at its middle, and it would step away from under
-                // the hand before the hand was in. Once in, a little more
-                // room to stay in than to come in.
-                let reach = shown.into == nest.id ? 0.6 : 0.5
-                if want >= Double(head) - reach, want <= Double(head) + reach {
+                let off = want - Double(head)
+                // An empty one, or one with no run among the kept, has no
+                // shut run to be above or below: anywhere over its row takes
+                // the tab in, else the rows around it would make way at its
+                // middle and it would step away from under the hand before
+                // the hand was in. Once in, a little more room to stay in
+                // than to come in.
+                guard !nest.open, let start = kept.firstIndex(where: { $0.nest?.within(nest) == true }),
+                      let end = kept.lastIndex(where: { $0.nest?.within(nest) == true }) else {
+                    if abs(off) <= (shown.into == nest.id ? 0.6 : 0.5) {
+                        var into = shown
+                        into.into = nest.id
+                        return into
+                    }
+                    continue
+                }
+                guard abs(off) <= 0.5 else { continue }
+                if abs(off) <= (shown.into == nest.id ? 0.3 : 0.25) {
                     var into = shown
                     into.into = nest.id
                     return into
                 }
+                only = (off < 0 ? start : end + 1, nest.parent?.id)
+                break
             }
         }
 
@@ -1242,8 +1274,9 @@ final class Folders: ObservableObject {
         let yours = rest.firstIndex { places[$0.id].map { !Nest.isKey($0.folder) } ?? false } ?? rest.count
         let keptIn = rest.prefix(while: \.kept).count
         // Only the places the hand could be near: every folder row and every
-        // tucked-away tab can put a slot one further from its index.
-        let reach = 3 + folders.count + tucked
+        // tucked-away tab can put a slot one further from its index, and
+        // so can a pair drawn as one row.
+        let reach = 3 + folders.count + tucked + (joined ? browser?.pairs.count ?? 0 : 0)
         // A hand can travel well past the final row. Clamp both insertion
         // bounds before converting to Int or indexing the remaining tabs.
         let near = want.rounded()
@@ -1293,6 +1326,15 @@ final class Folders: ObservableObject {
         }
         if shut, held.kept {
             options.append(Landing(index: from, slot: 0, kept: true, nest: held.nest?.id))
+        }
+        // Over a shut folder's top or bottom: only the place just above or
+        // below its run, among the folders it is in. Made here, not looked
+        // for among the near ones: a pair drawn as one row puts the run's
+        // index further down than the slots the search goes by, and with
+        // ten pairs above, the place was out of reach and the tab went
+        // among the pairs.
+        if let only {
+            options = [Landing(index: only.index, slot: 0, out: task, kept: true, nest: only.nest)]
         }
 
         // Where the held one would be drawn at each place depends only on
@@ -1408,9 +1450,12 @@ final class Folders: ObservableObject {
 
     /// `drawn`: the folders' rows as the column draws them now, for an
     /// empty one in the hand (ColumnDrag.emptyDrawn); worked out here
-    /// without it.
-    func nestLanding(_ nest: Nest, want: Double, deep: Int? = nil, among loose: [Tab], current: NestLanding? = nil,
-                     drawn: [String: Int]? = nil) -> NestLanding {
+    /// without it. `joined`: the two of a pair are one row, as `slots`
+    /// draws them; counted as two, every place under a pair was measured a
+    /// row low, and let go just above Clear it went into a folder above
+    /// (#1037).
+    func nestLanding(_ nest: Nest, want: Double, deep: Int? = nil, among loose: [Tab], joined: Bool = false,
+                     current: NestLanding? = nil, drawn: [String: Int]? = nil) -> NestLanding {
         // A folder of today's lands among the kept as one of them (#440).
         let today = nest.today ? Set(loose.filter { $0.nest?.within(nest) == true }.map(\.id)) : []
         let rest = loose.filter { $0.nest?.within(nest) != true }
@@ -1437,7 +1482,7 @@ final class Folders: ObservableObject {
                 // going to. Measured where it stood, the rows under the hand
                 // were a row off from those drawn, and every place between
                 // two shut folders was inside one (#1981).
-                let base = slots(rest, kept: today).folders
+                let base = slots(rest, joined: joined, kept: today).folders
                 let own = base[nest.key]
                 heads = base.filter { $0.key != nest.key }.mapValues { at in
                     let without = own.map { at > $0 ? at - 1 : at } ?? at
@@ -1446,7 +1491,7 @@ final class Folders: ObservableObject {
             } else {
                 var order = rest
                 order.insert(contentsOf: members, at: min(max(0, current.index), keptIn))
-                heads = slots(order, moved: Set(members.map(\.id)), kept: today).folders
+                heads = slots(order, joined: joined, moved: Set(members.map(\.id)), kept: today).folders
             }
             for folder in folders {
                 guard let other = folder.nest, other !== nest, !other.open || folder.members.isEmpty, !other.today, fits(other),
@@ -1488,21 +1533,31 @@ final class Folders: ObservableObject {
         var standsOver: [Int: Int] = [:]
         var begun: Set<String> = []
         var slot = 0
+        var seen: Set<Tab.ID> = []
+        var last: Tab.ID?
+        // The second of a pair drawn as one row: no row of its own, as in
+        // `slots` (after the first, or anywhere after it in a folder).
+        func second(_ tab: Tab, placed: Bool) -> Bool {
+            guard joined, let pair = browser?.pair(of: tab.id), pair.second == tab.id else { return false }
+            return placed ? seen.contains(pair.first) : pair.first == last
+        }
         for (at, tab) in rest.prefix(keptIn).enumerated() {
             prefix.append(slot)
+            defer { seen.insert(tab.id); last = tab.id }
             if !stood.before.isEmpty, begun.insert(run(tab)).inserted, let nests = stood.before[run(tab)] {
                 slot += nests.count
                 standsOver[at] = nests.count
             }
             guard let place = places[tab.id] else {
-                if !away.contains(tab.id) { slot += 1 }
+                if !away.contains(tab.id), !second(tab, placed: false) { slot += 1 }
                 continue
             }
             for key in place.chain where first[key] == nil {
                 first[key] = at
                 slot += 1
             }
-            if place.shown { slot += 1 }
+            if place.shown, !second(tab, placed: true) { slot += 1 }
+            if place.more > 0 { slot += 1 }
             for key in place.chain where ends[key] == at && folder(key)?.nest?.open == true {
                 slot += trail[key]?.filter { $0.key != carried }.count ?? 0
             }
@@ -1513,6 +1568,9 @@ final class Folders: ObservableObject {
         // Over a shut folder's top or bottom: the place just above or below
         // its run, among the folders it is in, wherever the nearest is.
         for index in 0...keptIn where only.map({ $0.index == index }) ?? true {
+            // Never between the two of a pair drawn as one row.
+            if joined, index > 0, index < keptIn, let pair = browser?.pair(of: rest[index].id),
+               pair.second == rest[index].id, pair.first == rest[index - 1].id { continue }
             let before = index > 0 ? rest[index - 1].nest?.chain ?? [] : []
             let after = index < keptIn ? rest[index].nest?.chain ?? [] : []
             var common = 0
@@ -1544,7 +1602,7 @@ final class Folders: ObservableObject {
             }
         }
         if only != nil, !gap.isFinite {
-            return nestLanding(nest, want: want, deep: deep, among: loose, current: nil)
+            return nestLanding(nest, want: want, deep: deep, among: loose, joined: joined, current: nil)
         }
         return best
     }

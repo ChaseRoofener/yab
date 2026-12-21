@@ -111,7 +111,10 @@ enum TaskWords {
         if ["dark mode", "light mode"].contains(text) { return true }
         if undoRequest(text) { return true }
         let first = words[0].trimmingCharacters(in: .punctuationCharacters)
-        let verbs: Set<String> = ["turn", "set", "enable", "disable", "change", "add", "connect", "reconnect", "disconnect", "create", "rename", "move", "pin", "unpin", "hide", "show", "make", "keep"]
+        let field = text.contains("command bar") || text.contains("omnibox") || text.contains("field style") || text.contains("field size")
+            || (words.contains("field") && words.contains(where: { ["full", "compact", "arc"].contains($0) }))
+        var verbs: Set<String> = ["turn", "set", "enable", "disable", "change", "add", "connect", "reconnect", "disconnect", "create", "rename", "move", "pin", "unpin", "hide", "show", "make", "keep"]
+        if field { verbs.formUnion(["switch", "use"]) }
         let asking = ["can", "could"].contains(first)
         guard verbs.contains(first) || (asking && words.dropFirst().contains(where: { verbs.contains($0) })) else { return false }
         // Every setting native_apply can change (NativeSetting.all), by the
@@ -124,9 +127,10 @@ enum TaskWords {
                         "small window", "window", "link", "domain", "site", "open in", "opens in",
                         // A site's own (site.*) and Reading Mode's.
                         "awake", "sleep", "chromium", "webkit", "reading", "reader", "tidy", "preview",
-                        // Energy Saver (EnergySaver), as Chromium and macOS name it.
-                        "energy saver", "battery saver", "power saving", "battery"]
-        return subjects.contains { text.contains($0) }
+                        // Energy Saver (EnergySaver), as a Chromium browser and macOS name it.
+                        "energy saver", "battery saver", "power saving", "battery",
+                        "recent here", "pin hover", "favorite hover", "pin previews", "favorite previews"]
+        return field || subjects.contains { text.contains($0) }
     }
 
     static func undoRequest(_ text: String) -> Bool {
@@ -255,11 +259,16 @@ extension Agents {
     /// brings out if it should show now. `said` is what its chat shows as
     /// your message when the words are Yab's own (Do It's), with
     /// `carrying` over it, and `name` the folder's until the agent names it.
+    /// `origin` is the window it was asked in, which everything of it
+    /// keeps: its chat, its tabs, its notices (#1009). Nil only for one
+    /// asked nowhere in particular (Settings' Connect), which takes the
+    /// bound browser as before.
     @discardableResult
     func task(_ words: String, context: [TaskContext], on tab: Tab?, choice: ModelChoice? = nil,
-              said: String? = nil, carrying: [String] = [], name: String? = nil, project: String? = nil) -> Session? {
+              said: String? = nil, carrying: [String] = [], name: String? = nil, project: String? = nil,
+              in origin: Browser? = nil) -> Session? {
         let words = words.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !words.isEmpty, let browser else { return nil }
+        guard !words.isEmpty, let browser = origin ?? self.browser else { return nil }
         // "Every weekday at 10, tell me…": a routine on the tabs it was
         // asked about, not a task now.
         if let (when, rest) = Routines.phrase(words) {
@@ -395,7 +404,7 @@ extension Agents {
               session.state.live, !session.quiet else { return }
         session.task = true
         objectWillChange.send()
-        if let browser, browser.active?.guest == session.id { browser.showChat(session.id) }
+        if let browser = window(of: id) ?? browser, browser.active?.guest == session.id { browser.showChat(session.id) }
     }
 
     /// Ask more, on the answer's page: the same task, only what the words
@@ -403,14 +412,16 @@ extension Agents {
     /// `given`: what went with the words (ChatAttachment.said), said after
     /// them, not inside the quote of their own words. `about`: the tabs
     /// among it, which make the message theirs, not the earlier work's.
-    func refine(_ session: Session, _ words: String, given: String = "", about tabs: [Tab] = []) {
-        let words = words.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !words.isEmpty else { return }
+    func refine(_ session: Session, _ text: String, given: String = "", about tabs: [Tab] = [],
+                labels: [String] = [], attachments: [ChatAttachment] = []) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty || !attachments.isEmpty else { return }
+        let words = trimmed.isEmpty ? ChatAttachment.noWords : trimmed
         if !session.result.isEmpty { session.earlier = session.result }
         session.progress = "Updating"
         session.read = false
         session.asked.append(words)
-        session.saying.append(words)
+        session.stageFollowUp(text, labels: labels, attachments: attachments)
         // Without tabs, files, quotes and mail go in as they always did.
         let quoted = tabs.isEmpty ? given + words : words
         let prompt = !tabs.isEmpty ? Agents.aboutTabsPrompt(words, given: given, bypass: browser?.prefs.agentsAsking == .bypass) : """
@@ -489,10 +500,11 @@ extension Agents {
         return lines.isEmpty ? "" : lines.joined(separator: " ") + " "
     }
 
-    /// A task in tabs of its own came to its end: the corner says so once,
-    /// unless you are looking at it, and Now keeps its pick.
+    /// A task in tabs of its own came to its end: the corner of the window
+    /// it began in says so once, unless you are looking at it there, and Now
+    /// keeps its pick.
     func taskEnded(_ session: Session, _ state: State) {
-        guard let browser else { return }
+        guard let browser = window(of: session.id) ?? browser else { return }
         // A routine's run: quiet unless it asks to say so, and gone when
         // it found nothing (Routines.finished).
         if session.routine != nil {
@@ -531,13 +543,13 @@ extension Agents {
         Hints.shared.compose()
     }
 
-    /// A task in tabs of its own asks: the folder lifts, and the corner
-    /// says so when you are elsewhere, with the way there. It is asked in
-    /// its chat: Show opens that, where the question and its choices are,
-    /// not the tab it stopped in.
+    /// A task in tabs of its own asks: the folder lifts, and the corner of
+    /// the window it began in says so when you are elsewhere, with the way
+    /// there. It is asked in its chat: Show opens that, where the question
+    /// and its choices are, not the tab it stopped in.
     func taskAsks(_ tab: Tab, _ session: Session) {
         // Work out of sight asks nobody: its tab can't be brought forward.
-        guard session.task, !session.sealed, let browser, browser.active !== tab else { return }
+        guard session.task, !session.sealed, let browser = window(of: session.id) ?? browser, browser.active !== tab else { return }
         if browser.chatOpen, browser.chatShown == Agents.shared.root(of: session.id) { return }
         browser.toaster.pop("\(session.name) needs you", mark: "agent.face", undo: { [weak browser] in
             browser?.showChat(session.id)
@@ -745,7 +757,8 @@ final class TaskLine: ObservableObject {
         let picked = ModelDefaults.shared.pickNow(.chats)
         let choice = ModelChoice(cli: picked.cli, model: picked.model, effort: picked.effort)
         let textOnly = picked.cli == "gemini" && !GeminiSupport.toolsProven
-        let session = Agents.shared.task(words, context: context, on: onPage && !textOnly ? tab : nil, choice: choice)
+        let session = Agents.shared.task(words, context: context, on: onPage && !textOnly ? tab : nil, choice: choice,
+                                         in: TaskLine.browser(of: tab))
         if textOnly, let session, let browser = TaskLine.browser(of: tab) { browser.showChat(session.id) }
     }
 
@@ -1039,9 +1052,10 @@ struct TaskLineView: View {
             .padding(.horizontal, 4)
         } else if !line.answer.isEmpty {
             ThreadScrollView {
-                Text(line.answer)
+                Text(AgentAnswer.rich(line.answer))
                     .font(.system(size: 13.5))
                     .foregroundStyle(Palette.ink)
+                    .lineSpacing(2)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1254,8 +1268,8 @@ extension Browser {
     /// walked to (the pointer resting on one is not a key), no row to finish
     /// the words with or walk to (an open tab, a page been to or kept, an
     /// address, a command): the list holds only the search, the engine's suggestions, the agent's
-    /// rows and the clipboard. The field's end says so, naming
-    /// Ask and its key.
+    /// rows and the clipboard. The field's end says so, as a launcher says
+    /// Quick AI and its key.
     var tabAsks: Suggestion? {
         guard FieldUnder.shared.tabAsks, AIUse.allows(.field), !query.answering, query.scope == nil, query.offering == nil, query.place == nil, query.edit == nil,
               picked == nil, ending?.isEmpty != false,
@@ -1274,7 +1288,7 @@ extension Browser {
     }
 
     /// ⇥ with words typed: Ask answers them at once, whichever row is on
-    /// top.
+    /// top, as a launcher's Tab goes to Quick AI.
     func askOnTab() -> Bool {
         // Words still being composed (an input method's): its Tab.
         if InputMethod.composing() { return false }

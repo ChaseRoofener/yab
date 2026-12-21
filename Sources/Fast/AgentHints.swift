@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-// A few quiet rows under a new tab's field offer
+// A few quiet rows under a new tab's field, the way an AI browser offers
 // what to do next: an icon, a name, and in gray what it is about.
 //
 // Two kinds. What is left of getting started, each gone once done or put
@@ -372,7 +372,10 @@ final class Hints: ObservableObject {
         // An agent's row about a mail you have since answered or read goes
         // without a word: you know, you did it.
         let found = agentFound.filter { $0.done == true || !MailCenter.shared.settled($0.url) }
-        let out = handedLook(Hints.order(found: found, noticed: noticed, setup: phone + connect + agentSetup, now: now), now: now)
+        // Connect is recomputed above: a cached copy must not bypass the
+        // current AI switch or a dismissal, or duplicate its live row.
+        let setup = agentSetup.filter { $0.id != Hints.connectID }
+        let out = handedLook(Hints.order(found: found, noticed: noticed, setup: phone + connect + setup, now: now), now: now)
         queue = out
         eligible = out.filter { $0.done != true }.map(\.id)
         // Four at most, not counting ones done and on their way out.
@@ -1519,12 +1522,12 @@ struct HintList: View {
         if hint.draft != nil { return "Reply ready" }
         guard let due = hint.due, hint.done != true else { return "" }
         let calendar = Calendar.current
-        let time = due.formatted(date: .omitted, time: .shortened)
+        let time = due.englishFormatted(date: .omitted, time: .shortened)
         if calendar.isDate(due, inSameDayAs: now) { return "Due " + time }
         if let tomorrow = calendar.date(byAdding: .day, value: 1, to: now), calendar.isDate(due, inSameDayAs: tomorrow) {
             return "Due tomorrow"
         }
-        return due < now ? "Overdue" : "Due " + due.formatted(.dateTime.month(.abbreviated).day())
+        return due < now ? "Overdue" : "Due " + due.formatted(AppDates.dateTime.month(.abbreviated).day())
     }
 
     /// A meeting in its last ten minutes, or begun a little ago.
@@ -1588,7 +1591,7 @@ struct HintList: View {
         .onTapGesture { if step == nil { hints.take(hint, in: browser) } }
         .onHover { inside in hovered = inside ? hint.id : (hovered == hint.id ? nil : hovered) }
         .contextMenu { if !hint.setup, !done { menu(hint, now: now) } }
-        .pointerTip(hint.seen.map { "Opened " + $0.formatted(date: .omitted, time: .shortened) } ?? "")
+        .pointerTip(hint.seen.map { "Opened " + $0.englishFormatted(date: .omitted, time: .shortened) } ?? "")
     }
 
     /// The row's own menu, the system's. One of yab's own is about today:

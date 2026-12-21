@@ -50,30 +50,91 @@ enum SyncShapes {
         }
     }
 
+    /// This Mac's places and those it deleted by hand, told to the journal
+    /// (SyncCenter's flush). Deleted by hand: marked first, then removed, so
+    /// the other devices tell it from a place that only left the two weeks.
+    static func tellVisits(_ list: [Visit], cuts: [String: Date], into journal: Journal) throws {
+        try reconcileVisits(journal, visits(list), cuts: cuts)
+    }
+
+    /// Which records a flush may remove for being missing from `now`. A Yab
+    /// from before ports were part of the key names a server's page without
+    /// its port (`localhost/blog` for localhost:3000/blog), so its record's
+    /// id is never in `now`. Removed, that device would write it back at its
+    /// next flush, and again after each. Such a record stays while this Mac
+    /// has its place, under the key with the port, and goes when the place does.
+    static func removable(keeping now: Collection) -> (SyncKit.Record) -> Bool {
+        { record in
+            guard let place = SyncVisit.key(of: record), place != record.id else { return true }
+            return now[place] == nil
+        }
+    }
+
     /// The places deleted here by hand (History.cuts) that sync holds,
     /// marked with when, for the flush to tell before it removes them: a
     /// removal alone also means a place left the two weeks or this Mac
     /// stopped syncing history, which the other devices must not follow.
-    /// Only places no longer in `now` and still alive in the journal.
+    /// Only places no longer in `now`. One already removed (another Mac
+    /// stopped syncing history) is cut too, or the others keep it. A
+    /// server's page is also cut under the key an older Yab gives it,
+    /// without the port, when that record is of the same page, so the
+    /// older device lets it go too.
     static func cut(_ cuts: [String: Date], in journal: Journal, keeping now: Collection) -> Collection {
         var out: Collection = [:]
         for (key, at) in cuts where now[key] == nil {
-            guard let record = journal.record(.init(collection: visit, id: key)), record.alive() else { continue }
-            var fields = record.visible
-            fields["cut"] = .number(at.timeIntervalSince1970.rounded(.down))
-            out[key] = fields
+            for id in [key, SyncVisit.portless(key)].compactMap({ $0 }) {
+                guard let record = journal.record(.init(collection: visit, id: id)),
+                      id == key || SyncVisit.key(of: record) == key else { continue }
+                // A removed one keeps what it said, so it is never up without
+                // its address between the mark and the removal.
+                var fields = record.alive() ? record.visible : record.fields.filter { !$0.value.isNull }
+                fields["cut"] = .number(at.timeIntervalSince1970.rounded(.down))
+                out[id] = fields
+            }
         }
         return out
+    }
+
+    /// This Mac's places told to the journal. Deleted by hand: marked
+    /// first, then removed, so the other devices tell it from a place that
+    /// only left the two weeks. Three-way (Journal.reconcile's `shown`):
+    /// a place goes up when it changed here, not because this Mac's copy
+    /// differs from the record. Two Macs that last searched different
+    /// things under one key (google.com/search) each sent theirs back on
+    /// every flush, forever.
+    /// A place another Mac removed without deleting it (it left the two
+    /// weeks there, or history sync was turned off there) is still this
+    /// Mac's, and goes up again whole. One deleted by hand stays gone unless
+    /// this Mac has been there since, as History.dropSynced keeps it.
+    static func reconcileVisits(_ journal: Journal, _ now: Collection, cuts: [String: Date]) throws {
+        let revive: (SyncKit.Record, [String: Value]) -> Bool = { record, fields in
+            guard let cut = cutVisits(from: [record]).first else { return true }
+            return (fields["last"]?.number ?? 0) > cut.at.timeIntervalSince1970 + 1
+        }
+        let ours = removable(keeping: now)
+        // An older Yab's record of a server's page, keyed without its port,
+        // was never in these files: it goes when the place it is of, which
+        // they held under the key with the port, leaves them.
+        let held = journal.shown(visit)
+        let olderOf: (SyncKit.Record) -> Bool = { record in
+            guard let place = SyncVisit.key(of: record), place != record.id else { return false }
+            return held[place] != nil && now[place] == nil
+        }
+        let cut = cut(cuts, in: journal, keeping: now)
+        if !cut.isEmpty { try journal.reconcile(visit, now.merging(cut) { mine, _ in mine }, within: ours, shown: true, orphaned: olderOf, revive: revive) }
+        try journal.reconcile(visit, now, within: ours, shown: true, orphaned: olderOf, revive: revive)
     }
 
     /// Places deleted by hand on another device, by key and when: a removed
     /// record whose last change before the removal was its cut. One cut
     /// once, visited again since and gone out of the two weeks, is not.
+    /// Keyed by the record's address, so a cut from an older Yab, whose ids
+    /// leave out a server's port, takes the place with the port here.
     static func cutVisits(from records: [SyncKit.Record]) -> [(key: String, at: Date)] {
         records.compactMap { record in
             guard !record.alive(), let at = record.fields["cut"]?.number, let stamp = record.stamps["cut"],
                   !record.stamps.contains(where: { $0.key != "cut" && $0.value > stamp }) else { return nil }
-            return (record.id, Date(timeIntervalSince1970: at))
+            return (SyncVisit.key(of: record) ?? record.id, Date(timeIntervalSince1970: at))
         }
     }
 
@@ -116,26 +177,114 @@ enum SyncShapes {
     /// noted on the same day adds up instead of one day's file beating the
     /// other's. A page or an entry written from mail stays on its Mac
     /// (Memory.fromMail, docs/casa.md).
-    static func memory(in folder: URL) -> Collection {
-        var out: Collection = [:]
+    static func memory(in folder: URL) -> Collection { memoryFolder(folder).pages }
+
+    /// The pages, and the paths of the pages here that don't go up: too
+    /// large for a record, or written from mail. Those are out of reach for
+    /// the journal: missing from `pages`, they are still no removal.
+    static func memoryFolder(_ folder: URL) -> (pages: Collection, held: Set<String>) {
+        var out: Collection = [:], held: Set<String> = []
         // Both sides without symlinks: /var is /private/var, and a path
         // cut at the wrong length names a page that isn't there.
         let root = folder.resolvingSymlinksInPath().path + "/"
-        guard let walker = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { return out }
+        guard let walker = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { return (out, held) }
         for case let url as URL in walker where url.pathExtension == "md" {
             let full = url.resolvingSymlinksInPath().path
             guard full.hasPrefix(root) else { continue }
             let path = String(full.dropFirst(root.count))
-            guard let text = try? String(contentsOf: url, encoding: .utf8), text.utf8.count < 48_000 else { continue }
+            guard let text = try? String(contentsOf: url, encoding: .utf8), text.utf8.count < 48_000 else { held.insert(path); continue }
             if path.hasPrefix("episodic/") {
                 for entry in entries(text) where !Memory.fromMail(entry) {
                     out[path + "#" + digest(entry)] = ["day": .string(path), "text": .string(entry)]
                 }
             } else if !Memory.fromMail(text) {
                 out[path] = ["text": .string(text)]
+            } else {
+                held.insert(path)
             }
         }
-        return out
+        return (out, held)
+    }
+
+    /// The memory folder told to the journal, three-way (Journal's
+    /// `shown`): a page goes up only when this Mac's files changed it since
+    /// they last said it, and one missing from them is removed only when
+    /// they held it. A page another Mac wrote that never reached this
+    /// folder (held for review by Forget, a mail page in its place, a Mac
+    /// back after weeks) is no delete, and a seed here (Memory.seedOnly)
+    /// never goes up, nor over a brief another Mac wrote: a seed that came
+    /// from elsewhere over a brief this folder holds is answered with the
+    /// brief (register 3060).
+    /// When this Mac and another both changed a page since it was last
+    /// shown here, both are kept: this Mac's under the page's name, the
+    /// other's as a copy beside it (`otherCopy`). Returns the copies made,
+    /// which the caller writes into the folder as a delivery would.
+    @discardableResult
+    static func reconcileMemory(_ journal: Journal, in folder: URL) throws -> [SyncKit.Record.Key] {
+        var (now, held) = memoryFolder(folder)
+        let started = journal.showing(memory)
+        let base = journal.shown(memory)
+        let records = Dictionary(journal.all(memory).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var seeded = Set<String>(), insist = Set<String>()
+        for (id, fields) in now where !id.contains("#") {
+            guard let text = fields["text"]?.string else { continue }
+            if Memory.seedOnly(id, text) { seeded.insert(id); continue }
+            // A seed that came from elsewhere (an older Yab) over a brief here.
+            if let record = records[id], record.alive(), let theirs = record["text"]?.string, Memory.seedOnly(id, theirs) { insist.insert(id) }
+        }
+        for id in seeded { now[id] = nil }
+        var copies: Collection = [:]
+        for (id, fields) in now where !id.contains("#") && !insist.contains(id) {
+            guard let mine = fields["text"]?.string, let record = records[id], record.alive(),
+                  let theirs = record["text"]?.string, theirs != mine, !Memory.seedOnly(id, theirs) else { continue }
+            let was = base[id]?["text"]?.string
+            // This Mac's own older words: the files moved on from them.
+            if record.stamps["text"]?.device == journal.clock.device { continue }
+            // Changed here only (the journal still says what was shown): an edit.
+            // Changed elsewhere only (the files still say it): no edit.
+            if started, let was, was == theirs || was == mine { continue }
+            var copy = otherCopy(id, taken: Set(records.keys).union(now.keys).union(copies.keys))
+            if let same = records.values.first(where: { $0.alive() && $0.id.hasPrefix(String(id.dropLast(3)) + " (") && $0["text"]?.string == theirs }) { copy = same.id }
+            copies[copy] = ["text": .string(theirs)]
+        }
+        // Nothing is removed until the folder was once read this way: before
+        // that this Mac can't tell a page it deleted from one it never had.
+        // A page here that doesn't go up (held) is no removal either: it grew
+        // past a record or mail wrote it, and the account's copy stays (#1040).
+        try journal.reconcile(memory, now, within: {
+            started && !seeded.contains($0.id) && !held.contains($0.fields["day"]?.string ?? $0.id)
+        }, shown: true, insist: insist)
+        guard !copies.isEmpty else { return [] }
+        // Each copy on its own: in the journal, never in what the files said,
+        // so it isn't removed before it is drawn here.
+        return try journal.reconcile(memory, copies, under: [])
+    }
+
+    /// A free name beside a page for the other Mac's copy of it:
+    /// "people/jane.md" is "people/jane (other copy).md", then "(other copy 2)".
+    static func otherCopy(_ id: String, taken: Set<String>) -> String {
+        let stem = id.hasSuffix(".md") ? String(id.dropLast(3)) : id
+        var n = 1
+        while true {
+            let name = stem + (n == 1 ? " (other copy).md" : " (other copy \(n)).md")
+            if !taken.contains(name) { return name }
+            n += 1
+        }
+    }
+
+    /// Memory pages another device removed whose words the journal still
+    /// holds, removed after `since` and missing from `folder`: what a Mac
+    /// that never had them took out before register 3060. Diary entries
+    /// come back into their day; mail's pages never synced, so none are here.
+    static func removedMemory(_ records: [SyncKit.Record], since: Date, in folder: URL) -> [SyncKit.Record] {
+        let present = memory(in: folder)
+        let cutoff = since.timeIntervalSince1970 * 1000
+        return records.filter { record in
+            guard !record.alive(), let deleted = record.deleted, Double(deleted.wall) >= cutoff,
+                  let text = record.fields["text"]?.string, !text.isEmpty, present[record.id] == nil else { return false }
+            if !record.id.contains("#") { return !Memory.seedOnly(record.id, text) }
+            return true
+        }
     }
 
     /// A day's entries: each "## " heading and what follows it.
@@ -249,10 +398,23 @@ enum SyncShapes {
         var out: Collection = [:]
         for path in files {
             guard let data = try? Data(contentsOf: folder.appendingPathComponent(path)), data.count < 48_000,
-                  let json = try? JSONDecoder().decode(Value.self, from: data) else { continue }
+                  var json = try? JSONDecoder().decode(Value.self, from: data) else { continue }
+            // The profile's `edited` is a set: a file written before it was
+            // sorted says the same in another order.
+            if path == "profile.json", case .object(var profile) = json, let edited = profile["edited"]?.array {
+                profile["edited"] = .array(edited.sorted { ($0.string ?? "") < ($1.string ?? "") })
+                json = .object(profile)
+            }
             out[path] = ["json": json]
         }
         return out
+    }
+
+    /// The profile a `profile.json` record carries, as its file reads.
+    static func profile(from record: SyncKit.Record) -> Profile? {
+        guard let json = record["json"], let data = try? JSONEncoder().encode(json) else { return nil }
+        let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
+        return try? decoder.decode(Profile.self, from: data)
     }
 
     /// Pictures you gave tabs and folders (custom-icons/), each one whole.
@@ -514,7 +676,7 @@ enum SyncShapes {
         "bookmarks.bar", "pages.zoom", "pages.fonts", "pages.dark", "pages.darkLook", "appearance.appIcon",
         "tabs.sleep", "tabs.awake", "tabs.tidy", "tabs.researchFolders", "tabs.linkFolders", "tabs.folderEmoji", "tabs.optShiftFolders", "tabs.meetingFolders", "spaces", "pins.everySpace", "peek", "links.small", "links.small.key",
         "split.rule", "quit.warn", "player.shown", "float.leave", "float.away",
-        "links.routes", "links.routes.kept", "links.routes.declined", "shortcuts",
+        "links.routes", LinkRoutes.manualKey, "links.routes.kept", "links.routes.declined", "shortcuts",
         "search.engine", "search.custom", "scopes.off", "scopes.keywords", "scopes.templates", "scopes.learn", "scopes.recent",
         "shield", "devSites", "extensions.private",
         "passwords.save", "passwords.fill", "passwords.never", "autofill.save", "autofill.fill", "autofill.forms", "autofill.drafts",

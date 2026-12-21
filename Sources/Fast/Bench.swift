@@ -30,7 +30,7 @@ final class Bench {
     static let shared = Bench()
     private var awake: NSObjectProtocol?
 
-    private weak var browser: Browser?
+    weak var browser: Browser?
     /// Tasks from the iPhone: their calls go to it and nowhere else (SyncCenter installs it).
     weak var remoteTaskReader: SyncTaskRead?
     /// The sync verb's Add a Device code (`invite`, `letin`).
@@ -456,7 +456,7 @@ final class Bench {
 
     // MARK: - the commands
 
-    private func handle(_ request: [String: Any], yab: Bool, _ given: @escaping ([String: Any]) -> Void) {
+    func handle(_ request: [String: Any], yab: Bool, _ given: @escaping ([String: Any]) -> Void) {
         if controlOnly { handleControl(request, given); return }
         // Before anything reads the request: a program that isn't Yab's own
         // learns only whether Yab is running.
@@ -464,11 +464,12 @@ final class Bench {
             given(["error": BenchCaller.refusal])
             return
         }
-        // An assistant in the cloud's call, narrowed first (AssistantBoundary).
-        if let browser, AssistantBoundary.caller(request) != nil {
+        // An assistant in the cloud's call, narrowed first (AssistantBoundary),
+        // in the very window it then runs in: a tab of another is checked there.
+        if let browser = target(request), AssistantBoundary.caller(request) != nil {
             switch AssistantBoundary.check(request, bench: self, browser: browser) {
             case .refuse(let why): given(["error": why])
-            case .pass(let bound): handleBound(bound, given)
+            case .pass(let bound): handleBound(bound, given, in: browser)
             }
             return
         }
@@ -489,7 +490,7 @@ final class Bench {
             WelcomeEnd.allowContext(WelcomeStage.shared)
         case "question-yes": Questions.shared.answer(true)
         case "question-no": Questions.shared.answer(false)
-        case "ask-fixture-task": _ = Agents.shared.task("Explain this synthetic fixture", context: [], on: nil)
+        case "ask-fixture-task": _ = Agents.shared.task("Explain this synthetic fixture", context: [], on: nil, in: browser)
         case "daily-suggestions": AgentSetupModel.shared.turnOnSuggestions(browser.prefs)
         case "recurring-checks":
             guard !browser.welcoming, let hint = Hints.shared.rows.first(where: { $0.id == "setup.watch" }) else { answer(["error": "recurring-checks row is not shown"]); return }
@@ -517,7 +518,7 @@ final class Bench {
         }
     }
 
-    private func handleBound(_ request: [String: Any], _ given: @escaping ([String: Any]) -> Void) {
+    private func handleBound(_ request: [String: Any], _ given: @escaping ([String: Any]) -> Void, in checked: Browser? = nil) {
         // What agents asked of Yab, for Yab Wrapped; not the probes of a
         // development build.
         if !Store.development, request["woken"] == nil, let verb = request["do"] as? String {
@@ -534,16 +535,7 @@ final class Bench {
             UsageProbe.end(usage)
             given(reply)
         }
-        // Long polls say how long they will hold; everything else answers
-        // well inside the time a tool call is given.
-        let polls = ["wait", "handoff-wait", "agent-wait", "import", "settle", "mail-time"].contains(request["do"] as? String ?? "")
-        let fixture = request["do"] as? String == "box" && request["act"] as? String == "prepare"
-        // Bringing another browser in waits on a person's yes and macOS's key.
-        let bringing = request["do"] as? String == "app-import" && request["check"] as? Bool != true
-        let osa = request["do"] as? String == "applescript"
-        // A jar of tens of thousands poured the old way, on a busy Mac.
-        let pour = request["do"] as? String == "cookie-pour"
-        let patience = bringing || pour ? 600 : fixture || osa ? 90 : polls ? min(request["seconds"] as? Double ?? 20, 60) + 5 : 25
+        let patience = Bench.patience(request)
         DispatchQueue.main.asyncAfter(deadline: .now() + patience) { answer(["error": "no answer within \(Int(patience)) s"]) }
         // A test can address either browser window without moving focus.
         let windowBrowser: Browser?
@@ -562,7 +554,7 @@ final class Bench {
                 return windows.indices.contains(number - 1) ? windows[number - 1].browser : nil
             } : nil
         }
-        guard let browser = windowBrowser ?? browser else {
+        guard let browser = checked ?? windowBrowser ?? target(request) else {
             answer(["error": "no browser"])
             return
         }
@@ -1197,6 +1189,11 @@ final class Bench {
                  "awaitingConfirmation": sync.awaitingJoinConfirmation]
             }
             switch request["action"] as? String ?? "status" {
+            case "memory-restore":
+                // Pages another device removed since `since` (seconds since
+                // 1970) put back from the journal (register 3060).
+                let since = Date(timeIntervalSince1970: request["since"] as? Double ?? 0)
+                answer(["restored": sync.restoreRemovedMemory(since: since)])
             case "category-controls":
                 syncCategoryControls(request, answer: answer)
             case "categories":
@@ -1660,7 +1657,7 @@ final class Bench {
             if request["inprocess"] as? Bool == true {
                 RunLoop.main.perform {
                     var failure: NSDictionary?
-                    // JXA through OSAKit, as the Raycast extension reads tabs (evals/raycast).
+                    // JXA through OSAKit, as a launcher's extension reads tabs (evals/raycast).
                     if request["language"] as? String == "JavaScript", let jxa = OSALanguage(forName: "JavaScript") {
                         let result = OSAScript(source: source, language: jxa).executeAndReturnError(&failure)
                         answer(["stdout": result?.stringValue ?? "", "exit": failure == nil ? 0 : 1,
@@ -1675,7 +1672,7 @@ final class Bench {
             }
             let script = Process()
             script.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            // "language": "JavaScript" for JXA, as the Raycast extension reads tabs (evals/raycast).
+            // "language": "JavaScript" for JXA, as a launcher's extension reads tabs (evals/raycast).
             script.arguments = (request["language"] as? String == "JavaScript" ? ["-l", "JavaScript"] : []) + ["-e", source]
             let out = Pipe(), err = Pipe()
             script.standardOutput = out
@@ -3841,7 +3838,7 @@ final class Bench {
                 if tab.hollow { tab.reload() }
                 let limit = Date().addingTimeInterval(12)
                 func ready() {
-                    if (!tab.loading && !tab.hollow) || Date() > limit { self.handleBound(request.merging(["woken": true]) { $1 }, answer) }
+                    if (!tab.loading && !tab.hollow) || Date() > limit { self.handleBound(request.merging(["woken": true]) { $1 }, answer, in: browser) }
                     else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { ready() } }
                 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { ready() }
@@ -4220,9 +4217,9 @@ final class Bench {
                 }
                 shoot(tab, to: URL(fileURLWithPath: path), width: width, answer)
             }
-            // An agent's picture of a Chromium page is read like its text:
-            // not of a page holding protected material.
-            guard request["session"] != nil, tab.engineKind == .chromium else { capture(); return }
+            // An agent's picture of a page is read like its text, on either
+            // engine: not of a page holding protected material.
+            guard request["session"] != nil else { capture(); return }
             house(tab)
             Task { @MainActor in
                 do {
@@ -6142,7 +6139,6 @@ final class Bench {
                 // takes it out.
                 let row = browser.keySky.place(tab.id)
                 let start = row.map { CGPoint(x: min($0.maxX + 12, room.minX + 20), y: $0.midY) } ?? CGPoint(x: room.midX, y: room.minY + 10)
-                let end = CGPoint(x: room.minX + room.width * share, y: room.midY)
                 guard SplitDeck.shared.begin(tab, in: browser, at: start) else {
                     answer(["error": "nowhere to drop"]); link.invalidate(); return
                 }
@@ -7928,6 +7924,7 @@ final class Bench {
                 "cmd-q": (12, "q", [.command]), "esc": (53, "\u{1b}", []), "return": (36, "\r", []),
                 "cmd-w": (13, "w", [.command]), "cmd-r": (15, "r", [.command]), "shift-cmd-w": (13, "w", [.shift, .command]),
                 "cmd-l": (37, "l", [.command]), "shift-cmd-c": (8, "c", [.shift, .command]),
+                "cmd-period": (47, ".", [.command]),
                 "opt-cmd-o": (31, "o", [.option, .command]), "cmd-o": (31, "o", [.command]),
                 "down": (125, String(UnicodeScalar(UInt32(NSDownArrowFunctionKey))!), [.function, .numericPad]),
                 "up": (126, String(UnicodeScalar(UInt32(NSUpArrowFunctionKey))!), [.function, .numericPad]),
@@ -8003,7 +8000,8 @@ final class Bench {
             // all, queued for its window the way a hand's arrive, and how
             // many reached the end of the window's responder chain unused,
             // each one a beep (Beeps). `url`: that page opened in front
-            // first, its tab's id in the answer. A --test run only: it types
+            // first, its tab's id in the answer. `popup`: on the extension
+            // popup that is open instead. A --test run only: it types
             // into the page.
             guard Store.testing else { answer(["error": "page-keys only works on a --test run, it would type into your page"]); return }
             Beeps.watch()
@@ -8012,10 +8010,12 @@ final class Bench {
                 answer(["id": tab.id.uuidString])
                 return
             }
-            guard let tab = browser.active, let window = tab.page.window else { answer(["error": "no page in front"]); return }
+            let popup = request["popup"] as? Bool == true
+            let view: NSView? = popup ? ExtensionPopup.shared.view : browser.active?.page
+            guard let view, let window = view.window else { answer(["error": popup ? "no popup open" : "no page in front"]); return }
             NSApp.activate(ignoringOtherApps: true)
-            window.makeKeyAndOrderFront(nil)
-            if request["focus"] as? Bool ?? true { window.makeFirstResponder(tab.page) }
+            if popup { window.makeKey() } else { window.makeKeyAndOrderFront(nil) }
+            if request["focus"] as? Bool ?? true { window.makeFirstResponder(view) }
             let names = request["keys"] as? [String] ?? []
             let beeps = Beeps.count, quieted = PageView.quieted, before = browser.active?.id
             for name in names {
@@ -8032,7 +8032,7 @@ final class Bench {
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + (request["wait"] as? Double ?? 1.0)) {
                 answer(["beeps": Beeps.count - beeps, "quieted": PageView.quieted - quieted,
-                        "tabChanged": browser.active?.id != before, "key": NSApp.keyWindow === window,
+                        "tabChanged": browser.active?.id != before, "key": window.isKeyWindow,
                         "responder": (window.firstResponder).map { "\(type(of: $0))" } ?? "none",
                         "window": "\(type(of: window))"])
             }
@@ -8530,6 +8530,9 @@ final class Bench {
             if let dots = request["spaceDots"] as? Bool { browser.prefs.spaceDots = dots }
             if let names = request["spaceNames"] as? Bool { browser.prefs.spaceNames = names }
             if let compact = request["compactField"] as? Bool { browser.prefs.compactField = compact }
+            if Store.testing, let style = (request["fieldStyle"] as? String).flatMap(FieldStyle.init(rawValue:)) {
+                browser.prefs.fieldStyle = style
+            }
             // The column out over the page as a card, as the edge brings it.
             if let on = request["sidepeek"] as? Bool, browser.prefs.sidebar, browser.prefs.sideShut {
                 Brim.bring(browser, out: on)
@@ -9680,6 +9683,26 @@ final class Bench {
         }
     }
 
+    /// How long a request may take before the bench answers it with "no
+    /// answer within": long polls say how long they will hold; everything
+    /// else answers well inside the time a tool call is given. `yab mcp`
+    /// waits this long and a margin more (Wire.ask), so a browser whose
+    /// main thread stopped, which can't fire this timer either, still gets
+    /// its caller an answer.
+    nonisolated static func patience(_ request: [String: Any]) -> TimeInterval {
+        let verb = request["do"] as? String ?? ""
+        let polls = ["wait", "handoff-wait", "agent-wait", "import", "settle", "mail-time"].contains(verb)
+        let fixture = verb == "box" && request["act"] as? String == "prepare"
+        // Bringing another browser in waits on a person's yes and macOS's key.
+        let bringing = verb == "app-import" && request["check"] as? Bool != true
+        let osa = verb == "applescript"
+        // A jar of tens of thousands poured the old way, on a busy Mac.
+        let pour = verb == "cookie-pour"
+        // A number as JSON gives it (NSNumber) or as Swift wrote it (Int).
+        let seconds = (request["seconds"] as? NSNumber)?.doubleValue ?? 20
+        return bringing || pour ? 600 : fixture || osa ? 90 : polls ? min(seconds, 60) + 5 : 25
+    }
+
     /// A verb this build has no word for, said with the build, so whoever
     /// sent it can tell it came from another (Wire.stranger says the rest).
     nonisolated static func unknown(_ verb: String) -> [String: Any] {
@@ -9693,6 +9716,29 @@ final class Bench {
         return browser.tabs.first { $0.id.uuidString.lowercased().hasPrefix(ref) }
             ?? browser.parkedTabs.first { $0.id.uuidString.lowercased().hasPrefix(ref) }
             ?? browser.outside.first { $0.id.uuidString.lowercased().hasPrefix(ref) }
+    }
+
+    /// The window a call works in: `browser`, or the one holding the tab it
+    /// names when that is another. A task's own tabs stay in the first
+    /// window when it closes, while its calls go to the one in front (#819),
+    /// and what a verb does to a tab's window must be done to its own.
+    func holder(of request: [String: Any], in browser: Browser) -> Browser {
+        guard find(request, in: browser) == nil else { return browser }
+        return BrowserWindows.shared.browsers.first { find(request, in: $0) != nil } ?? browser
+    }
+
+    /// The window a call runs in when the call doesn't pick one.
+    /// A task's calls work in the window its task began in (#1009):
+    /// the tabs it opens, the person's tabs it reads, its questions.
+    /// A private window keeps agents out of private tabs (benchOpen
+    /// forces every tab there to be shy, which agent calls hide and
+    /// refuse), so a task started in one falls back to the bound normal
+    /// browser. One that began nowhere in particular (a routine's run,
+    /// a task from the iPhone, an agent that attached itself) keeps the
+    /// bound browser, as does one whose window has closed.
+    private func target(_ request: [String: Any]) -> Browser? {
+        let preferred = (request["session"] as? String).flatMap { Agents.shared.browsingWindow(of: $0) } ?? browser
+        return preferred.map { holder(of: request, in: BrowserWindows.shared.live($0)) }
     }
 
     @available(macOS 15.4, *)
@@ -9772,7 +9818,8 @@ final class Bench {
     }
 
     func missing(_ request: [String: Any]) -> [String: Any] {
-        ["error": "no tab “\(request["id"] as? String ?? "")”, see tabs"]
+        let ref = request["id"] as? String ?? ""
+        return ["error": AgentTabCleanup.shared.closedNote(ref) ?? "no tab “\(ref)”, see tabs"]
     }
 
     /// The space's name over the column's rows (SpaceName), on the screen
@@ -9825,6 +9872,9 @@ final class Bench {
             // The mark it wears: "picture", "blank" (one that draws nothing,
             // feedback #368) or "letter".
             "mark": tab.displayIcon.map { Favicons.blank($0) ? "blank" : "picture" } ?? "letter",
+            // What its hover card and the band offer to play, "" for nothing
+            // (evals/tab-marks-3104): only a tab that was heard has one.
+            "tune": tab.tune.map { $0.playing ? "playing" : "paused" } ?? "",
             // Where it was pinned or kept, and gone on from there.
             "home": tab.home?.absoluteString ?? "",
             "away": tab.awayFromHome,

@@ -190,7 +190,7 @@ final class SyncCenter: ObservableObject {
                 guard let seal, let data = record["secret"]?.string.flatMap({ seal.reveal($0, in: record.key) }) else { return nil }
                 return SyncWallet.contextAddress(data, id: record.id)
             }, writeAddress: { address, record in
-                guard let data = try? JSONEncoder().encode(address) else { return false }
+                guard let data = Wallet.addressData(address) else { return false }
                 let facts = record["facts"].flatMap { try? JSONEncoder().encode($0) }
                 return Wallet.put(card: false, record.id, secret: data, facts: facts, from: record.latest?.wall)
             })
@@ -645,6 +645,7 @@ final class SyncCenter: ObservableObject {
         // (refused) gives up its id, so it can join again (R7).
         let previousClient = client
         let previousState = state
+        let previousAccount = seal?.account
         let previousDevice = previousClient?.device.id ?? Store.settings.string(forKey: "sync.device")
         let finish = { [self] in
             previousClient?.stop()
@@ -667,6 +668,11 @@ final class SyncCenter: ObservableObject {
             walletSeen = []
             walletEpoch += 1
             walletChanges = -1
+            // Joining this account again, what the two agreed on counts
+            // again, and removals made there meanwhile come out here.
+            if let previousAccount, let mirror, !everywhere {
+                SyncAddons.noteLeft(account: previousAccount, extensions: Array(mirror.ledger.extensions.keys))
+            }
             mirror?.forget()
             mirror = nil
             leaving = false
@@ -756,7 +762,11 @@ final class SyncCenter: ObservableObject {
         self.seal = seal
         self.journal = journal
         if Store.settings.bool(forKey: SyncCategory.replayKey) { journal.cursor = 0 }
-        let ledger = (try? Data(contentsOf: Self.ledgerFile)).flatMap { try? JSONDecoder().decode(SyncAddons.Ledger.self, from: $0) } ?? SyncAddons.Ledger()
+        var ledger = (try? Data(contentsOf: Self.ledgerFile)).flatMap { try? JSONDecoder().decode(SyncAddons.Ledger.self, from: $0) } ?? SyncAddons.Ledger()
+        // Joining: nothing is agreed on but what this Mac had in this very
+        // account when it left it, so joining never takes an extension
+        // away because the account removed it once (register 3498).
+        if merging, ledger.extensions.isEmpty { ledger.extensions = SyncAddons.rejoining(account: seal.account) }
         mirror = SyncMirror(extensions: Extensions.shared, plugins: Boosts.shared, ledger: ledger) { ledger in
             if let ledger, let data = try? JSONEncoder().encode(ledger) { try? data.write(to: Self.ledgerFile, options: .atomic) }
             else if ledger == nil { try? FileManager.default.removeItem(at: Self.ledgerFile) }
@@ -1104,8 +1114,9 @@ final class SyncCenter: ObservableObject {
                 return
             }
             let failed: Error?
+            var copies: [SyncKit.Record.Key] = []
             do {
-                try MainBudget.chunk("sync.flush.tell") { try Self.tell(read, into: journal) }
+                copies = try MainBudget.chunk("sync.flush.tell") { try Self.tell(read, into: journal) }
                 failed = read.failed
             } catch {
                 failed = error
@@ -1114,6 +1125,7 @@ final class SyncCenter: ObservableObject {
             DispatchQueue.main.async { [weak self] in
                 defer { done?() }
                 guard let self, self.journal === journal, !self.leaving else { after?(false); return }
+                if !copies.isEmpty { self.drawMemory(copies.compactMap { journal.record($0) }, journal: journal, epoch: ContextPrivacy.shared.epoch) }
                 self.flushed(collections, journal: journal, failed: failed != nil)
                 after?(failed == nil)
             }
@@ -1126,8 +1138,8 @@ final class SyncCenter: ObservableObject {
         var spaces: [Space]?
         /// The spaces whose rows go; the rows are read with the journal work.
         var rows: [UUID]?
-        /// Whether the shared pins head the first space here, so go as its
-        /// pins (SharedPins.syncRow).
+        /// Whether sharing is on, so pins use their canonical first-space
+        /// wire owner regardless of its local profile (SharedPins.syncRow).
         var pinsShown = false
         var bookmarks: [Bookmark]?
         var settings: [String: Any]?
@@ -1181,8 +1193,11 @@ final class SyncCenter: ObservableObject {
     }
 
     /// The collections told to the journal in the order they always were;
-    /// the first that fails stops the rest.
-    nonisolated static func tell(_ read: Flush, into journal: Journal) throws {
+    /// the first that fails stops the rest. Returns the memory copies kept
+    /// beside a page both this Mac and another changed (reconcileMemory),
+    /// for the folder to draw.
+    @discardableResult
+    nonisolated static func tell(_ read: Flush, into journal: Journal) throws -> [SyncKit.Record.Key] {
         let collections = read.collections
         if let spaces = read.spaces {
             try journal.reconcile(SyncShapes.space, SyncShapes.spaces(spaces, orders: orders(SyncShapes.space, in: journal)))
@@ -1197,17 +1212,20 @@ final class SyncCenter: ObservableObject {
         if let routines = read.routines { try SyncShapes.reconcileRoutines(journal, routines, device: read.device) }
         if let projects = read.projects { try journal.reconcile(SyncShapes.project, SyncShapes.projects(projects)) }
         if let visits = read.visits {
-            let now = SyncShapes.visits(visits)
-            // Deleted by hand: marked first, then removed, so the other
-            // devices tell it from a place that only left the two weeks.
-            let cut = SyncShapes.cut(read.cuts, in: journal, keeping: now)
-            if !cut.isEmpty { try journal.reconcile(SyncShapes.visit, now.merging(cut) { mine, _ in mine }) }
-            try journal.reconcile(SyncShapes.visit, now)
+            do {
+                try SyncShapes.tellVisits(visits, cuts: read.cuts, into: journal)
+            } catch {
+                // Deleted by hand and not told: told with the next flush.
+                let cuts = read.cuts
+                if !cuts.isEmpty { DispatchQueue.main.async { MainActor.assumeIsolated { History.shared.keepCuts(cuts) } } }
+                throw error
+            }
         }
         if let now = read.now { try SyncNow.reconcile(journal, now, device: read.device) }
-        if read.failed != nil { return }
+        if read.failed != nil { return [] }
+        var copies: [SyncKit.Record.Key] = []
         if collections.contains(SyncShapes.memory) {
-            try journal.reconcile(SyncShapes.memory, SyncShapes.memory(in: Memory.folder))
+            copies = try SyncShapes.reconcileMemory(journal, in: Memory.folder)
         }
         if collections.contains(SyncShapes.file) {
             try journal.reconcile(SyncShapes.file, SyncShapes.files(in: Store.folder))
@@ -1218,6 +1236,7 @@ final class SyncCenter: ObservableObject {
         if collections.contains(SyncShapes.answer) {
             try journal.reconcile(SyncShapes.answer, SyncShapes.answers(FormAnswers.load().said))
         }
+        return copies
     }
 
     /// Back on the main thread once the journal is told: the wallet,
@@ -1234,6 +1253,81 @@ final class SyncCenter: ObservableObject {
         Keymap.shared.adoptStored()
     }
 
+    /// Memory pages the journal changed, drawn into the folder: each page a
+    /// change touched written whole or removed, a day written again from all
+    /// its entries. What Forget holds for review stays out (mayTakeSync), and
+    /// a seed never replaces a brief this Mac holds (register 3060): the
+    /// next flush answers it with the brief.
+    private func drawMemory(_ changed: [SyncKit.Record], journal: Journal, epoch: String) {
+        ContextPrivacy.shared.transaction {
+            guard ContextPrivacy.shared.current(epoch) else { return }
+            let eligible = journal.all(SyncShapes.memory).filter { ContextPrivacy.shared.mayTakeSync("memory/" + $0.id, epoch: epoch, stamp: $0.latest, image: ContextSyncReplay.image($0)) }
+            let files = SyncShapes.memoryFiles(from: eligible)
+            var paths = Set<String>()
+            for record in changed where ContextPrivacy.shared.mayTakeSync("memory/" + record.id, epoch: epoch, stamp: record.latest, image: ContextSyncReplay.image(record)) {
+                if let day = record.fields["day"]?.string { paths.insert(day) } else { paths.insert(record.id) }
+            }
+            for path in paths where !path.contains("..") && path.hasSuffix(".md") {
+                let url = Memory.folder.appendingPathComponent(path)
+                let here = try? String(contentsOf: url, encoding: .utf8)
+                // A page mail wrote here stays as it is: it never syncs, and
+                // another Mac taking back its own copy doesn't take this one.
+                if !path.hasPrefix("episodic/"), let here, Memory.fromMail(here) { continue }
+                if path.hasPrefix("episodic/"), let text = files[path] {
+                    // An entry written here since the last read stays: it
+                    // goes up with the next one.
+                    let known = Set(eligible.compactMap { $0.fields["day"]?.string == path ? $0.fields["text"]?.string : nil })
+                    let local = (here.map(SyncShapes.entries) ?? []).filter { !known.contains($0) }
+                    let date = url.deletingPathExtension().lastPathComponent
+                    let all = (SyncShapes.entries(text) + local).sorted()
+                    try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try? ("# \(date)\n\n" + all.joined(separator: "\n\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
+                } else if let text = files[path] {
+                    if Memory.seedOnly(path, text), let here, !Memory.seedOnly(path, here) { continue }
+                    try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try? text.write(to: url, atomically: true, encoding: .utf8)
+                } else {
+                    try? FileManager.default.removeItem(at: url)
+                }
+            }
+        }
+    }
+
+    /// Memory pages another device removed since `since` whose words this
+    /// Mac's journal still holds, put back in the folder; the next flush
+    /// sends them up again. What Forget cleared here stays cleared.
+    /// Returns the paths put back.
+    @discardableResult
+    func restoreRemovedMemory(since: Date) -> [String] {
+        guard let journal else { return [] }
+        let lost = SyncShapes.removedMemory(journal.all(SyncShapes.memory), since: since, in: Memory.folder).filter { record in
+            guard let fence = ContextPrivacy.shared.syncFence("memory/" + record.id) else { return true }
+            return record.stamps["text"].map { $0 > fence } ?? false
+        }
+        var restored: [String] = []
+        for record in lost {
+            guard let text = record.fields["text"]?.string else { continue }
+            let path = record.fields["day"]?.string ?? record.id
+            guard !path.contains(".."), path.hasSuffix(".md") else { continue }
+            let url = Memory.folder.appendingPathComponent(path)
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let here = try? String(contentsOf: url, encoding: .utf8)
+            let body: String
+            if path.hasPrefix("episodic/") {
+                let date = url.deletingPathExtension().lastPathComponent
+                let entries = Set((here.map(SyncShapes.entries) ?? []) + [text]).sorted()
+                body = "# \(date)\n\n" + entries.joined(separator: "\n\n") + "\n"
+            } else {
+                // A seed in the brief's place gives way; a page written since stays.
+                if let here, !Memory.seedOnly(path, here) { continue }
+                body = text
+            }
+            if (try? body.write(to: url, atomically: true, encoding: .utf8)) != nil { restored.append(record.id) }
+        }
+        if !restored.isEmpty { changed(SyncShapes.memory) }
+        return restored
+    }
+
     private func flushed(_ collections: Set<String>, journal: Journal, failed: Bool) {
         if !failed {
             do {
@@ -1241,8 +1335,8 @@ final class SyncCenter: ObservableObject {
                     flushWallet()
                 }
                 if !merging, collections.contains(SyncAddons.ext) {
-                    let changed = joiningAddons.removeValue(forKey: SyncAddons.ext) ?? []
-                    try takeExtensions(journal, changed: changed.compactMap { journal.record(.init(collection: SyncAddons.ext, id: $0)) })
+                    joiningAddons[SyncAddons.ext] = nil
+                    try takeExtensions(journal)
                 }
                 if !merging, collections.contains(SyncAddons.plugin) {
                     let changed = joiningAddons.removeValue(forKey: SyncAddons.plugin) ?? []
@@ -1259,8 +1353,8 @@ final class SyncCenter: ObservableObject {
     }
 
     /// Each space's row as its file has it, or as last asked to be written
-    /// (Session.read), on any thread. `pinsShown`: the shared pins head the
-    /// first space here (SharedPins.on, read on the main thread).
+    /// (Session.read), on any thread. `pinsShown`: sharing is on, so its
+    /// pins use the canonical first-space owner (read on the main thread).
     nonisolated static func rows(_ spaces: [UUID], pinsShown: Bool) -> [UUID: Session.Shape] {
         // The shared pins go as the first space's (SharedPins.syncRow).
         var rows = Dictionary(spaces.map { ($0, SharedPins.syncRow($0, pinsShown: pinsShown)) }, uniquingKeysWith: { first, _ in first })
@@ -1300,6 +1394,17 @@ final class SyncCenter: ObservableObject {
         let named = Set((living + livingFolders).compactMap { $0["folder"]?.string })
         // Nor a pair whose other tab hasn't come yet.
         let heldTabs = Set(every.map(\.id))
+        // Nor one whose tabs, as this Mac last took them in, stand in
+        // another space than it does: a split view moved a record at a
+        // time (PhoneSync.move, or a page between them) can't be drawn
+        // until its tabs and it are in one space again, and a removal
+        // here would win over the pair's own move when it came.
+        let standing = Dictionary(living.compactMap { record in record["parent"]?.string.map { (record.id, $0) } },
+                                  uniquingKeysWith: { first, _ in first })
+        func apart(_ pair: SyncKit.Record, _ ids: [String]) -> Bool {
+            let space = pair["parent"]?.string
+            return ids.allSatisfy { standing[$0] != nil } && ids.contains { standing[$0] != space }
+        }
         // Catch-up pages are ordered by sequence. A space renamed after its
         // tabs can arrive in a later page: absence from local rows is not a
         // close until this Mac has received that space. Tombstones count as
@@ -1316,11 +1421,15 @@ final class SyncCenter: ObservableObject {
         func orphaned(_ record: SyncKit.Record) -> Bool {
             record["parent"]?.string.map(goneSpaces.contains) ?? false
         }
+        // Pins still in the shared pins' file with sharing off are a
+        // hand-back not yet on disk (SharedPins.unsettled): absent from the
+        // rows, they are not closed, nor their pairs, until it is (#909).
+        let unsettled = SharedPins.unsettled()
         // Three-way (Journal.reconcile's `shown`): only what these files
         // changed since they were last read goes up, so rows that haven't
         // drawn what the journal already holds are no edit (register 2589).
         try journal.reconcile(SyncShapes.tab, out.tabs, within: {
-            !awaitingSpace($0) && !SyncShapes.elsewhere($0, device: device, marked: marked)
+            !awaitingSpace($0) && !SyncShapes.elsewhere($0, device: device, marked: marked) && !unsettled.contains($0.id)
         }, shown: true, orphaned: orphaned)
         // Nor the folders and pairs of those tabs: another Mac's folder of
         // today's tabs, or two of its tabs side by side, are never in this
@@ -1332,7 +1441,9 @@ final class SyncCenter: ObservableObject {
         }, shown: true, orphaned: orphaned)
         try journal.reconcile(SyncShapes.pair, out.pairs, within: { pair in
             let ids = pair.id.split(separator: "|").map(String.init)
-            return !awaitingSpace(pair) && !ids.contains(where: awayIDs.contains) && ids.allSatisfy(heldTabs.contains)
+            return !awaitingSpace(pair) && !ids.contains(where: awayIDs.contains) && !ids.contains(where: unsettled.contains)
+                && ids.allSatisfy(heldTabs.contains)
+                && (!apart(pair, ids) || orphaned(pair))
         }, shown: true, orphaned: orphaned)
     }
 
@@ -1387,7 +1498,9 @@ final class SyncCenter: ObservableObject {
                 self.walletStamps = read.stamps
                 self.walletSeen = read.seen
                 do {
-                    for collection in SyncWallet.collections { try journal.reconcile(collection, read.now[collection] ?? [:]) }
+                    for collection in SyncWallet.collections where read.differs.contains(collection) {
+                        try journal.reconcile(collection, read.now[collection] ?? [:])
+                    }
                     Vault.published(read.published)
                 } catch {
                     NSLog("sync: %@", String(describing: error))
@@ -1405,7 +1518,8 @@ final class SyncCenter: ObservableObject {
         guard SyncWallet.on, let seal else { return }
         walletEpoch += 1
         walletQueue.async {
-            SyncWallet.write(records, seal: seal, contextEpoch: contextEpoch)
+            // Nothing written in and nothing here newer: nothing to read back.
+            guard SyncWallet.write(records, seal: seal, contextEpoch: contextEpoch) else { return }
             DispatchQueue.main.async { [weak self] in self?.changed(SyncWallet.login) }
         }
     }
@@ -1506,9 +1620,9 @@ final class SyncCenter: ObservableObject {
 
     /// Extensions: one read of the mirror, from a flush or from records that
     /// came in; what waits to be put in, to SyncInstalls.
-    private func takeExtensions(_ journal: Journal, changed: [SyncKit.Record] = []) throws {
+    private func takeExtensions(_ journal: Journal) throws {
         guard let mirror else { return }
-        let missing = try mirror.extensions(journal, changed: Set(changed.map(\.id)))
+        let missing = try mirror.extensions(journal)
         SyncInstalls.shared.want(SyncAddons.ext, missing)
     }
 
@@ -1601,7 +1715,7 @@ final class SyncCenter: ObservableObject {
             for key in installed {
                 let parts = key.split(separator: "/", maxSplits: 1).map(String.init)
                 guard parts.count == 2 else { continue }
-                if parts[0] == SyncAddons.ext { Extensions.shared.remove(parts[1]) }
+                if parts[0] == SyncAddons.ext { Extensions.shared.remove(parts[1], byHand: false) }
                 if parts[0] == SyncAddons.plugin { Boosts.shared.removeSynced(parts[1]) }
             }
         }
@@ -1742,12 +1856,6 @@ final class SyncCenter: ObservableObject {
             let gone = local.keys.filter { id in !fresh.contains { $0.id == id } }
             addedSpaces = Set(fresh.map(\.id)).subtracting(local.keys)
             for id in gone { primary?.deleteSpace(id) }
-            // The first space never takes sign-ins of its own, as it is
-            // never given them here (Spaces.firstShares, #909): kept
-            // sharing, and the account told so once this delivery is in.
-            if Spaces.firstShares(&fresh) {
-                DispatchQueue.main.async { [weak self] in self?.changed(SyncShapes.space) }
-            }
             Spaces.write(fresh)
         }
 
@@ -1807,18 +1915,24 @@ final class SyncCenter: ObservableObject {
 
         if let settings = by[SyncShapes.setting] {
             let split = Store.settings.bool(forKey: SyncShapes.shortcutsSplit)
+            var routeKeys = Set<String>()
             for record in settings where SyncShapes.syncs(record.id) && (SyncAddons.on || !SyncShapes.extensionSetting(record.id)) {
                 // Keys come one an action once this Mac has split them, and
                 // until then as the whole dictionary (SyncShapes, shortcuts).
                 if record.id.hasPrefix(SyncShapes.shortcutPrefix) || (split && record.id == SyncShapes.shortcutsKey) { continue }
                 // A Mac in use joining keeps its pins apart (SharedPins.joining).
                 if record.id == SharedPins.key, SharedPins.holdsApart(Store.settings) { continue }
+                if record.id == LinkRoutes.manualKey, !record.alive() { continue }
+                if [LinkRoutes.key, LinkRoutes.manualKey, LinkRoutes.keptKey, LinkRoutes.declinedKey].contains(record.id) {
+                    routeKeys.insert(record.id)
+                }
                 if record.alive(), let value = record["value"].flatMap(SyncShapes.plist) {
                     Store.settings.set(value, forKey: record.id)
                 } else {
                     Store.settings.removeObject(forKey: record.id)
                 }
             }
+            if !routeKeys.isEmpty { LinkRoutes.shared.adoptSyncedSettings(routeKeys) }
             let fresh = Preferences()
             for browser in BrowserWindows.shared.browsers {
                 let paint = fresh.usesSpaces ? browser.space.paint : nil
@@ -1832,41 +1946,7 @@ final class SyncCenter: ObservableObject {
             }
         }
 
-        if let changed = by[SyncShapes.memory] {
-            ContextPrivacy.shared.transaction {
-            guard ContextPrivacy.shared.current(fetched.contextEpoch) else { return }
-            let eligible = journal.all(SyncShapes.memory).filter { ContextPrivacy.shared.mayTakeSync("memory/" + $0.id, epoch: fetched.contextEpoch, stamp: $0.latest, image: ContextSyncReplay.image($0)) }
-            let files = SyncShapes.memoryFiles(from: eligible)
-            // Each page a change touched, written whole or removed; a day is
-            // written again from all its entries.
-            var paths = Set<String>()
-            for record in changed where ContextPrivacy.shared.mayTakeSync("memory/" + record.id, epoch: fetched.contextEpoch, stamp: record.latest, image: ContextSyncReplay.image(record)) {
-                if let day = record.fields["day"]?.string { paths.insert(day) } else { paths.insert(record.id) }
-            }
-            for path in paths where !path.contains("..") && path.hasSuffix(".md") {
-                let url = Memory.folder.appendingPathComponent(path)
-                // A page mail wrote here stays as it is: it never syncs, and
-                // another Mac taking back its own copy doesn't take this one.
-                if !path.hasPrefix("episodic/"), let here = try? String(contentsOf: url, encoding: .utf8), Memory.fromMail(here) { continue }
-                if path.hasPrefix("episodic/"), let text = files[path] {
-                    // An entry written here since the last read stays: it
-                    // goes up with the next one.
-                    let known = Set(eligible.compactMap { $0.fields["day"]?.string == path ? $0.fields["text"]?.string : nil })
-                    let local = ((try? String(contentsOf: url, encoding: .utf8)).map(SyncShapes.entries) ?? []).filter { !known.contains($0) }
-                    let date = url.deletingPathExtension().lastPathComponent
-                    let all = (SyncShapes.entries(text) + local).sorted()
-                    try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    try? ("# \(date)\n\n" + all.joined(separator: "\n\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
-                } else if let text = files[path] {
-                    try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    try? text.write(to: url, atomically: true, encoding: .utf8)
-                } else {
-                    try? FileManager.default.removeItem(at: url)
-                }
-            }
-        }
-
-        }
+        if let changed = by[SyncShapes.memory] { drawMemory(changed, journal: journal, epoch: fetched.contextEpoch) }
 
         // A place gone from the two weeks, or from a Mac that stopped
         // syncing history, stays here. One deleted by hand on another device
@@ -1888,7 +1968,7 @@ final class SyncCenter: ObservableObject {
             }
         } else if SyncAddons.on {
             do {
-                if let changed = by[SyncAddons.ext] { try takeExtensions(journal, changed: changed) }
+                if by[SyncAddons.ext] != nil { try takeExtensions(journal) }
                 if by[SyncAddons.plugin] != nil || by[SyncAddons.part] != nil {
                     try takePlugins(journal, changed: by[SyncAddons.plugin] ?? [], parts: by[SyncAddons.part] ?? [])
                 }
@@ -1935,9 +2015,8 @@ final class SyncCenter: ObservableObject {
         for record in files {
             if record.id == "know.json", !ContextPrivacy.shared.mayTakeSync("know.json", epoch: fetched.contextEpoch, stamp: record.latest, image: ContextSyncReplay.image(record)) { continue }
             if record.id == "profile.json" {
-                guard ContextPrivacy.shared.current(fetched.contextEpoch), record.alive(), let json = record["json"], let data = try? JSONEncoder().encode(json) else { continue }
-                let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
-                if let incoming = try? decoder.decode(Profile.self, from: data) { _ = ContextPrivacy.shared.mergeSyncedProfile(incoming, epoch: fetched.contextEpoch, stamp: record.latest, image: ContextSyncReplay.image(record)) }
+                guard ContextPrivacy.shared.current(fetched.contextEpoch), record.alive(), let incoming = SyncShapes.profile(from: record) else { continue }
+                _ = ContextPrivacy.shared.mergeSyncedProfile(incoming, epoch: fetched.contextEpoch, stamp: record.latest, image: ContextSyncReplay.image(record))
                 continue
             }
             ContextPrivacy.shared.transaction {
@@ -2042,7 +2121,7 @@ extension Browser {
                     tab.arrive(at: entry.depth, now: true)
                 }
             } else {
-                tab = Tab(id: Tab.returning(id), configuration: Web.configuration(store: Spaces.store(for: space)), engine: entry.engineKind)
+                tab = Tab(id: Tab.returning(id), configuration: Web.configuration(store: Spaces.store(for: space)), engine: entry.restoredEngine)
                 prepare(tab)
                 tab.restore(url: url, title: entry.title)
                 tab.arrive(at: entry.depth)

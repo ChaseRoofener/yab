@@ -293,7 +293,7 @@ final class Userscripts: ObservableObject {
         }
     }
 
-    /// The file goes to Tampermonkey's own install page:
+    /// The file goes to Tampermonkey's own install page, as in a Chromium browser:
     /// straight there, as its rule would send it, since the rule's redirect
     /// would otherwise come back here as the install page (`takes`).
     /// Violentmonkey takes the file itself.
@@ -517,7 +517,7 @@ final class Userscripts: ObservableObject {
                 parts.append(installs.formatted() + (installs == 1 ? " install" : " installs"))
             }
             if let when = (value["code_updated_at"] as? String).flatMap({ ISO8601DateFormatter.fractional.date(from: $0) ?? ISO8601DateFormatter().date(from: $0) }) {
-                let format = Calendar.current.isDate(when, equalTo: Date(), toGranularity: .year) ? Date.FormatStyle().month(.abbreviated).day() : Date.FormatStyle().month(.abbreviated).day().year()
+                let format = Calendar.current.isDate(when, equalTo: Date(), toGranularity: .year) ? AppDates.dateTime.month(.abbreviated).day() : AppDates.dateTime.month(.abbreviated).day().year()
                 parts.append("updated " + when.formatted(format))
             }
         }

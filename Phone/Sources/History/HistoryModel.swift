@@ -101,7 +101,10 @@ final class HistoryModel {
     /// Places another device went to, as they come.
     func syncedChanged(_ places: [SyncedPlace]) {
         guard !places.isEmpty else { return }
-        for place in places where place.last >= (synced[place.key]?.last ?? 0) || place.title != synced[place.key]?.title {
+        // Two records can be one place (an older Yab's key without the
+        // port, and a newer one's): the newer visit is the row, as in
+        // adoptSynced. A record's own `last` never goes back.
+        for place in places where place.last >= (synced[place.key]?.last ?? 0) {
             synced[place.key] = place
         }
         revision += 1
@@ -197,7 +200,7 @@ extension AppModel {
     }
 
     /// A page chosen in History: in the tab in front when that is an empty
-    /// New Tab, else a new tab. A page
+    /// New Tab, else a new tab, as the system browser opens one from its list. A page
     /// already open in this space is brought up rather than opened twice.
     /// History is never private: from Private it opens in ordinary browsing.
     func openFromHistory(_ entry: HistoryEntry) {

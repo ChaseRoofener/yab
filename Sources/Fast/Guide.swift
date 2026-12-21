@@ -39,17 +39,21 @@ enum Guide {
     Settings > Tabs > Energy Saver defaults to Off for smooth scrolling. Native setting energy-saver
     accepts off, low (on battery below 20%), or unplugged. macOS Low Power Mode alone does not enable it.
     Settings opens with ⌘,; Cmd+T searches commands and settings pages, including Appearance.
+    Settings > Tabs > Show recent pages on pin hover enables Recent here, off by default;
+    settings.set.pin-recent-hover changes it through native_apply. Live pin content keeps its previews.
     Settings > Appearance has Theme (System, Light, Dark), Window, Look (color, transparency, grain and
     Glass, the bead at the transparency slider's end that makes the window frame Liquid Glass tinted with
     the space's color on macOS 26; Match Arc or Chrome under it), App icon, Sidebar (Left, Right, or Off for tabs across the top), Tab icons, Density (Comfortable, Arc's sizes, or Compact), Address bar (Hidden, Site or Full URL)
-    and Bookmarks bar. Settings > Websites has Page size (three Aa)
+    and Bookmarks bar. Settings > Appearance > Field changes the command bar for ⌘T and ⌘L in all windows.
+    Use settings.set.field-size with full, compact or arc. Arc is a wider version of Compact with taller rows.
+    Settings > Websites has Page size (three Aa)
     and Fonts, whose Customize… sheet holds Font size, the families and Minimum font size, Dark pages,
     and a row to Reading Mode's page.
     There is no separate font-size preference for Yab's interface.
     To make a website's text and content larger use Zoom In (⌘+), smaller Zoom Out (⌘-), reset Actual
     Size (⌘0). Zoom is remembered per site; it does not resize Yab's interface or change only fonts.
     Site search: a site's alias (Settings > Field > Sites) then Tab searches that site from the field;
-    Space does too while Sites' Keyboard shortcut is Space or Tab; site-search-space
+    Space does too while Sites' Keyboard shortcut is Space or Tab, as a Chromium browser's is; site-search-space
     off makes it Tab alone.
     Cmd+T's Ask answers from supplied context; action requests can continue as a task with tools.
     Neither needs Mac access to explain or change supported Yab controls. Native tools read and change
@@ -135,7 +139,7 @@ enum Guide {
 
     /// Goes up when what the skill file says changes, so an older one on
     /// disk can be told to set up again.
-    static let skillVersion = 3
+    static let skillVersion = 4
 
     static var version: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"
@@ -259,6 +263,20 @@ enum Guide {
     Tasks wake a closed Yab without bringing a window forward. It normally quits after 30 idle
     minutes; serve keeps it running. `serve --no-person` refuses requests that need someone at Yab.
     `serve --stop` stops Yab, including active tasks. Use it only when that is intended.
+
+    10. Read and change Yab's own settings:
+
+    ```bash
+    \(command) settings show theme
+    \(command) settings actions engine
+    \(command) settings apply site.set_engine '{"site":"github.com","value":"webKit"}'
+    ```
+
+    These are the MCP native tools, with the same permissions. A change that needs the user's yes
+    waits for it, then exits 3 while still unanswered; `settings operation ID --session SESSION`
+    asks again within \(Int(Mcp.keptFor / 60)) minutes. In `exec`, `native_context`, `native_actions`, `native_apply`,
+    `native_operation` and `native_undo` are functions. Undo works only inside one `exec` script,
+    after `native_apply` in that script. See `\(command) settings --help`.
 
     ## When Yab needs the user
 

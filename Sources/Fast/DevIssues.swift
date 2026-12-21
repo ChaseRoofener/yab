@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-// The card's list of what went wrong on the page, drawn as Chromium's console
+// The card's list of what went wrong on the page, drawn as a Chromium browser's console
 // draws it: an error a pink row, a warning a yellow one, in a fixed-width
 // face, the same words said again one row with a count, ▶ for the stack,
 // where it was said on the right, a link into Sources. The failed requests
@@ -124,7 +124,7 @@ extension DevCopy {
             if let page { line.append("Page " + clean(page.absoluteString)) }
             if let size, size.width > 0 { line.append("\(Int(size.width))×\(Int(size.height))") }
             line.append(browser)
-            line.append(Date().formatted(date: .abbreviated, time: .shortened))
+            line.append(Date().englishFormatted(date: .abbreviated, time: .shortened))
             out += line.joined(separator: " · ") + "\n"
         }
         for entry in errors + warnings {
@@ -419,7 +419,7 @@ struct DevIssues: View {
 
 /// The list's bar: the search, the filters after it, and from the right edge
 /// what copies, on one row while the search keeps `least` there. With less
-/// room, as Chromium's Network bar wraps, the search and what copies take the
+/// room, as a Chromium browser's Network bar wraps, the search and what copies take the
 /// first row and the filters go under them. An HStack of them was wider
 /// than the card beside the page, and SwiftUI cut it at both edges, the
 /// rows under it too.
@@ -494,7 +494,7 @@ private struct IssueBar: Layout {
 
 // MARK: - a row
 
-/// A row as Chromium's console draws one: the level's ground and ink, its
+/// A row as a Chromium browser's console draws one: the level's ground and ink, its
 /// mark, ▶ for what is under it, the words in a fixed-width face, a count,
 /// and where it was said on the right.
 private struct IssueRow: View, Equatable {

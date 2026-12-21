@@ -487,7 +487,7 @@ extension Browser {
     private func purchaseItems(_ filter: Int) -> [PlaceItem] {
         let book = Purchases.shared
         let now = Date()
-        let day = DateFormatter()
+        let day = AppDates.formatter()
         day.setLocalizedDateFormatFromTemplate("MMMd")
         switch filter {
         case 1:
@@ -751,7 +751,7 @@ extension Browser {
                 query.stock.jumps[key] = jump
             }
             return PlaceItem(id: "visit.\(key).\(Int(at.timeIntervalSince1970))", section: Browser.day(at), title: title,
-                             source: passage.flatMap { $0.isEmpty ? nil : "…\($0)…" } ?? "\(host) · \(at.formatted(date: .omitted, time: .shortened))",
+                             source: passage.flatMap { $0.isEmpty ? nil : "…\($0)…" } ?? "\(host) · \(at.englishFormatted(date: .omitted, time: .shortened))",
                              tile: .site(host), what: .visit(url: url, title: title, key: key, at: at, count: count))
         }
     }
@@ -769,7 +769,7 @@ extension Browser {
         }
         return projects + Chat.listed(Chats.shared.all).map { chat in
             let live = Agents.shared.session(chat.id)?.state.live == true
-            let when = Calendar.current.isDateInToday(chat.updated) ? chat.updated.formatted(date: .omitted, time: .shortened)
+            let when = Calendar.current.isDateInToday(chat.updated) ? chat.updated.englishFormatted(date: .omitted, time: .shortened)
                                                                      : Browser.day(chat.updated)
             let gist = Chat.plain(chat.answer)
             let project = Projects.shared.project(chat.project).map { "in " + $0.name }
@@ -779,7 +779,7 @@ extension Browser {
         }
     }
 
-    /// The snippets: one line each, the name and
+    /// The snippets as a launcher lists its own: one line each, the name and
     /// what is typed for it, under when it was last used (This Month, This
     /// Year, Earlier), the last used first. Searched, by name first, then
     /// by their words.
@@ -1278,12 +1278,12 @@ extension Browser {
         if calendar.isDateInToday(date) { return "Today" }
         if calendar.isDateInYesterday(date) { return "Yesterday" }
         if let days = calendar.dateComponents([.day], from: date, to: Date()).day, days < 7 {
-            return date.formatted(.dateTime.weekday(.wide))
+            return date.formatted(AppDates.dateTime.weekday(.wide))
         }
         if !calendar.isDate(date, equalTo: Date(), toGranularity: .year) {
-            return date.formatted(.dateTime.month(.wide).day().year())
+            return date.formatted(AppDates.dateTime.month(.wide).day().year())
         }
-        return date.formatted(.dateTime.month(.wide).day())
+        return date.formatted(AppDates.dateTime.month(.wide).day())
     }
 
     /// A site's name as a person says it: stripe.com is Stripe.
@@ -1460,7 +1460,8 @@ extension Browser {
             out.append(FieldAction(id: "hand", title: "Do It: Don’t Renew", keys: Keymap.shared.text(.fieldCopy), symbol: "agent.face", featured: true) {
                 let hint = Purchases.hint(item, now: Date())
                 guard let session = Agents.shared.task(Browser.doItWords(hint, now: Date()), context: [], on: nil, said: "Do It",
-                                                       carrying: [Browser.handed(hint, now: Date()).label], name: "Don’t renew \(p.merchant)") else { return }
+                                                       carrying: [Browser.handed(hint, now: Date()).label], name: "Don’t renew \(p.merchant)",
+                                                       in: self) else { return }
                 Hints.shared.hand(hint.id, to: session.id)
                 self.close()
             })
@@ -1850,12 +1851,12 @@ extension Browser {
             self.close()
             self.open(url, foreground: false, from: self.active)
         })
-        // Deleted, in the red of what goes for
+        // Deleted, as the system browser and Chrome say it, in the red of what goes for
         // good; ⌘ or ⇧ picks more rows for one Delete (PlacePicks).
         out.append(FieldAction(id: "delete", title: "Delete from History", keys: Keymap.shared.text(.fieldDelete), symbol: "yab.page.trash", group: 3, danger: true) {
             Diary.shared.forget(keys: [key]) { [weak self] in self?.askHistory() }
-            // The address field's history keeps a page by its pretty address.
-            self.history.forget(Address.pretty(url).lowercased())
+            // The address field's history keeps a page by its key.
+            self.history.forget(History.key(for: url))
         })
         if let host = url.host() {
             out.append(FieldAction(id: "forgetsite", title: "Delete All from \(Browser.site(host))…", symbol: "yab.globe.trash", group: 3, danger: true) {
@@ -1869,7 +1870,7 @@ extension Browser {
                     guard yes else { return }
                     // From the address field's suggestions too, page by page.
                     Diary.shared.forget(host: host) { [weak self] urls in
-                        urls.forEach { self?.history.forget(Address.pretty($0).lowercased()) }
+                        urls.forEach { self?.history.forget(History.key(for: $0)) }
                     }
                 }
             })
@@ -2108,7 +2109,8 @@ extension Browser {
 }
 
 extension Browser {
-    /// Where a downloaded file came from, written on it: the file's address, then the page's. The Finder's Get Info shows
+    /// Where a downloaded file came from, written on it as the system browser writes
+    /// it: the file's address, then the page's. The Finder's Get Info shows
     /// it, and a file dropped back in knows its page.
     nonisolated static func writeWhereFrom(_ file: URL, _ sources: [URL]) {
         guard !sources.isEmpty,

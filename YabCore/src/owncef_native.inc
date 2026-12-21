@@ -200,6 +200,7 @@ static NSDictionary* NativeHookCapabilities() {
            @"nativeOriginalCallerVersion": @(original_caller::Ready() ? 1 : 0),
            @"nativeRemoteRead": @NO,
            @"nativeAudible": @(YABCORE_NATIVE_AUDIBLE),
+           @"nativeActionState": @(YABCORE_NATIVE_ACTION_STATE),
            @"nativeMediaSession": @(YABCORE_NATIVE_MEDIA_SESSION),
            @"nativeCaptureActivity": @(YABCORE_NATIVE_CAPTURE_ACTIVITY),
            @"nativeDisplaySource": @(YABCORE_NATIVE_DISPLAY_SOURCE),
@@ -735,7 +736,7 @@ static NSDictionary* ExtensionSidePanelRequest(NSDictionary* info) {
 }
 #endif
 #if YABCORE_EXTENSION_SURFACES
-// chrome.sidePanel.setOptions as Chromium kept it (patch 0124): a valid
+// chrome.sidePanel.setOptions as a Chromium browser kept it (patch 0124): a valid
 // extension, Chrome's tab id (-1, the global options), an optional path of
 // bounded length and an optional switch. Nil for anything else.
 static NSDictionary* ExtensionPanelOptionsEvent(NSDictionary* info) {
@@ -998,7 +999,7 @@ static bool NativeHookRequest(Tab& t, NSString* method, NSDictionary* p, NSStrin
     return true;
   }
   if ([method isEqual:@"extension.actionMenu"] || [method isEqual:@"extension.actionMenu.run"]) {
-    // The extension's own rows of its button's menu, as Chromium lists them,
+    // The extension's own rows of its button's menu, as a Chromium browser lists them,
     // and the one a person chose there (patch 0124).
 #if YABCORE_EXTENSION_SURFACES
     NSString* extension = S(p, @"extension");
@@ -1025,7 +1026,7 @@ static bool NativeHookRequest(Tab& t, NSString* method, NSDictionary* p, NSStrin
     return true;
   }
   if ([method isEqual:@"extension.omnibox"]) {
-    // Yab's field in an extension's keyword, as Chromium's omnibox tells the
+    // Yab's field in an extension's keyword, as a Chromium browser's omnibox tells the
     // extension (patch 0124); suggestions come back as
     // extension.omniboxSuggestions on this page.
 #if YABCORE_EXTENSION_SURFACES

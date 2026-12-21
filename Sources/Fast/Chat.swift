@@ -32,6 +32,9 @@ struct Chat: Codable, Identifiable, Equatable {
     var model: String?
     /// Codex's thread id or Claude Code's session id, to carry on from.
     var thread: String?
+    /// True once the thread lives in Yab’s own Codex history. No account
+    /// identifiers or paths are needed to reopen it after account changes.
+    var codexInYab: Bool?
     var items: [ChatItem]
     var subagents: [Sub] = []
     var tabs: [TabRef] = []
@@ -81,6 +84,11 @@ struct Chat: Codable, Identifiable, Equatable {
     var textOnly: Bool? = nil
     /// Gemini's explicit reasoning choice, kept with its model across relaunch.
     var effort: String? = nil
+    /// Stopped, or its next message still owes the agent the stop note
+    /// (Agents.stoppedLine), when last kept: a chat brought back after a
+    /// relaunch says so too (#964). Optional, so chats written before it
+    /// read as they were.
+    var afterStop: Bool? = nil
 
     /// Gmail's data is in it: mail began it, an email or a list was given,
     /// or a mail tool ran. Such a chat stays on this Mac: sync never sends

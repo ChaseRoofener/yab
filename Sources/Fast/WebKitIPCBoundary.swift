@@ -1,5 +1,6 @@
 import AppKit
 import WebKit
+import os
 
 /// Last UI-process boundary, including ordinary WKWebViews (mail, tools,
 /// extension popups) and QuietScript's private entry point. Checking just the
@@ -89,12 +90,35 @@ enum WebKitIPCBoundary {
         return values.allSatisfy { visit($0, 0) }
     }
 
+    /// Refusals in the unified log, readable there: NSLog's text shows as
+    /// <private>, so a page that lost Yab's scripts left no trace.
+    static let log = Logger(subsystem: "dev.serafim.fast", category: "WebKitIPC")
+
     @discardableResult static func allow(_ values: [Any], _ operation: String) -> Bool {
         guard fits(values) else {
-            NSLog("WebKit IPC refused %@: payload budget exceeded", operation)
+            log.error("refused \(operation, privacy: .public): payload budget exceeded")
             return false
         }
         return true
+    }
+
+    /// The scripts Yab sent through addUserScript. A controller also lists
+    /// the content scripts its extensions inject, which WebKit sends itself,
+    /// as shared-memory attachments, once per granted pattern; their budget
+    /// is the catalog's (`validateExtensions`), never the inline payload's.
+    /// Counted into the aggregate, a few extensions on one site filled it,
+    /// and every script of Yab's own for that page was refused: the float
+    /// script, forms, passkeys (YouTube with SponsorBlock, 1Password and
+    /// Enhancer: 103 extension scripts, 9.2 MB as UTF-16).
+    private static let sent = NSHashTable<WKUserScript>.weakObjects()
+
+    /// Whether `script` may join `existing` on a controller: within the
+    /// script count, all of them, and with Yab's own sources, the ones sent
+    /// through addUserScript, within the payload budget.
+    static func admits(_ script: WKUserScript, into existing: [WKUserScript]) -> Bool {
+        guard existing.count < scriptLimit else { return false }
+        let own = existing.filter { sent.contains($0) }
+        return allow(own.map { $0.source } + [script.source], "addUserScript aggregate")
     }
 
     /// Native WKWebExtension content scripts bypass addUserScript. Validate
@@ -105,36 +129,96 @@ enum WebKitIPCBoundary {
     /// applying the inline payload budget to source bytes rejects otherwise
     /// small catalogs such as BetterCampus before WebKit can load them.
     static func validateExtensions(at folders: [URL]) throws {
-        var count = 0
-        for folder in folders {
-            let manifestURL = folder.appendingPathComponent("manifest.json")
-            let size = try manifestURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? byteLimit
-            guard size < byteLimit / 2 else { throw error }
-            let manifest = try JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as? [String: Any] ?? [:]
-            guard allow([manifest], "extension manifest") else { throw error }
-            var groups = manifest["content_scripts"] as? [[String: Any]] ?? []
-            let registered = folder.appendingPathComponent("_yab/registered.json")
-            if FileManager.default.fileExists(atPath: registered.path) {
-                let size = try registered.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? byteLimit
-                guard size < byteLimit / 2 else { throw error }
-                let list = try JSONSerialization.jsonObject(with: Data(contentsOf: registered))
-                guard allow([list], "registered extension catalog") else { throw error }
-                groups += list as? [[String: Any]] ?? []
+        try validateExtensions(folders.map { ($0, nil) })
+    }
+
+    /// The host access a loaded context has, which decides how many times
+    /// WebKit copies each content script (`injectedScripts`).
+    struct Grants {
+        var patterns: [WKWebExtension.MatchPattern]
+        var allHosts: Bool
+        /// WebKit's file URL access, which adds a `file://` pass to all hosts.
+        var fileAccess: Bool
+
+        /// `fileAccess`: when nil, read from `context`.
+        @MainActor init(_ context: WKWebExtensionContext, fileAccess: Bool? = nil) {
+            patterns = Array(context.grantedPermissionMatchPatterns.keys)
+            allHosts = context.hasAccessToAllHosts
+            self.fileAccess = fileAccess ?? Grants.fileAccess(of: context)
+        }
+
+        init(patterns: [WKWebExtension.MatchPattern], allHosts: Bool, fileAccess: Bool = false) {
+            self.patterns = patterns
+            self.allHosts = allHosts
+            self.fileAccess = fileAccess
+        }
+
+        /// WebKit has no public getter for it; a WebKit without the SPI has no `file://` pass.
+        @MainActor static func fileAccess(of context: WKWebExtensionContext) -> Bool {
+            let get = NSSelectorFromString("_hasAccessToFileURLs")
+            guard context.responds(to: get) else { return false }
+            typealias Get = @convention(c) (AnyObject, Selector) -> Bool
+            return unsafeBitCast(context.method(for: get), to: Get.self)(context, get)
+        }
+    }
+
+    /// How many user scripts and style sheets WebKit makes of `groups` under
+    /// `grants`: each file once per granted pattern its group overlaps, or
+    /// once for all hosts and once more for `file://` when file access is on
+    /// (WebExtensionContext::addInjectedContent).
+    /// Never less than each file once, which grants given later can reach.
+    static func injectedScripts(_ groups: [[String: Any]], grants: Grants?) -> Int {
+        let files = groups.map { (($0["js"] as? [String])?.count ?? 0) + (($0["css"] as? [String])?.count ?? 0) }
+        let once = files.reduce(0, +)
+        guard let grants else { return once }
+        if grants.allHosts { return grants.fileAccess ? once * 2 : once }
+        var total = 0
+        for granted in grants.patterns {
+            for (group, count) in zip(groups, files) where count > 0 {
+                let matches = group["matches"] as? [String] ?? []
+                let overlaps = matches.contains { string in
+                    guard let include = try? WKWebExtension.MatchPattern(string: string) else { return true }
+                    return include.matchesAllHosts || include.matches(granted, options: [.ignorePaths, .matchBidirectionally])
+                }
+                if overlaps { total += count }
             }
+        }
+        return max(total, once)
+    }
+
+    /// `validateExtensions(at:)` with each folder's grants, so the script
+    /// budget counts what WebKit will inject rather than every file once.
+    /// A folder's content script groups: its manifest's and those registered at run time.
+    static func catalogGroups(at folder: URL) throws -> [[String: Any]] {
+        let manifestURL = folder.appendingPathComponent("manifest.json")
+        let size = try manifestURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? byteLimit
+        guard size < byteLimit / 2 else { throw error }
+        let manifest = try JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as? [String: Any] ?? [:]
+        guard allow([manifest], "extension manifest") else { throw error }
+        var groups = manifest["content_scripts"] as? [[String: Any]] ?? []
+        let registered = folder.appendingPathComponent("_yab/registered.json")
+        if FileManager.default.fileExists(atPath: registered.path) {
+            let size = try registered.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? byteLimit
+            guard size < byteLimit / 2 else { throw error }
+            let list = try JSONSerialization.jsonObject(with: Data(contentsOf: registered))
+            guard allow([list], "registered extension catalog") else { throw error }
+            groups += list as? [[String: Any]] ?? []
+        }
+        return groups
+    }
+
+    static func validateExtensions(_ catalogs: [(folder: URL, grants: Grants?)]) throws {
+        var count = 0
+        for (folder, grants) in catalogs {
+            let groups = try catalogGroups(at: folder)
+            let injected = injectedScripts(groups, grants: grants)
+            guard injected <= scriptLimit - count else {
+                NSLog("WebKit IPC refused extension catalog: pattern expansion exceeds script budget")
+                throw error
+            }
+            count += injected
             for group in groups {
-                // Older WebKit creates one injected script per match pattern.
-                // Count that expansion too, even on versions that share it.
-                let copies = max(1, (group["matches"] as? [String])?.count ?? 1)
                 for name in (group["js"] as? [String] ?? []) + (group["css"] as? [String] ?? []) {
-                    guard copies <= scriptLimit - count else {
-                        NSLog("WebKit IPC refused extension catalog: pattern expansion exceeds script budget")
-                        throw error
-                    }
-                    count += copies
-                    guard count <= scriptLimit else {
-                        NSLog("WebKit IPC refused extension catalog: too many script files")
-                        throw error
-                    }
                     let file = folder.appendingPathComponent(name.trimmingCharacters(in: CharacterSet(charactersIn: "/")))
                     // Check that the resource exists without reading its code
                     // into the UI process. WebKit owns source serialization.
@@ -253,12 +337,12 @@ enum WebKitIPCBoundary {
                 // Also stops every clear/re-add survivor loop, even a future
                 // caller that forgets that extension scripts survive a clear.
                 guard !existing.contains(where: { $0 === script }) else { return }
-                guard existing.count < scriptLimit,
-                      allow(existing.map { $0.source } + [script.source], "addUserScript aggregate") else {
-                    NSLog("WebKit IPC refused addUserScript: script count/aggregate budget exceeded")
+                guard admits(script, into: existing) else {
+                    log.error("refused addUserScript: \(existing.count, privacy: .public) scripts there, \(script.source.utf16.count, privacy: .public) characters new")
                     return
                 }
                 call(controller, sel, script)
+                sent.add(script)
             }
             return imp_implementationWithBlock(block)
         }

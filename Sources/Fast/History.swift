@@ -140,7 +140,7 @@ struct Suggestion: Identifiable, Equatable {
     }
 }
 
-struct Visit: Codable {
+struct Visit: Codable, Hashable {
     var url: String
     var key: String
     var title: String
@@ -157,7 +157,7 @@ struct Visit: Codable {
 }
 
 /// A place's visits in one space.
-struct SpaceVisits: Codable {
+struct SpaceVisits: Codable, Hashable {
     var count: Int
     var last: Date
 }
@@ -265,8 +265,8 @@ final class History: ObservableObject {
 
     /// Whether a site has been gone to in this space.
     func been(at url: URL, in space: UUID) -> Bool {
-        let host = (url.host() ?? "").lowercased()
-        return keys(in: space).contains(host.hasPrefix("www.") ? String(host.dropFirst(4)) : host)
+        guard url.host() != nil, let front = URL(string: "/", relativeTo: url)?.absoluteURL else { return false }
+        return keys(in: space).contains(History.key(for: front))
     }
 
     /// A space's Frequent: as the whole history's, from the visits made in
@@ -297,6 +297,24 @@ final class History: ObservableObject {
         }
         spaceFrequent[space] = (day, counted, list)
         return Array(list.prefix(limit))
+    }
+
+    /// A site's key without its port: `localhost` for `localhost:3000`,
+    /// `[fd00::1]` for `[fd00::1]:3000`.
+    nonisolated static func bareHost(_ key: String) -> String {
+        if key.hasPrefix("["), let end = key.firstIndex(of: "]") { return String(key[...end]) }
+        return String(key.prefix { $0 != ":" && $0 != "/" })
+    }
+
+    /// Two places' visits in each space, added up.
+    nonisolated private static func joined(_ a: [String: SpaceVisits]?, _ b: [String: SpaceVisits]?) -> [String: SpaceVisits]? {
+        guard let b, !b.isEmpty else { return a }
+        var all = a ?? [:]
+        for (id, here) in b {
+            let was = all[id]
+            all[id] = SpaceVisits(count: (was?.count ?? 0) + here.count, last: max(was?.last ?? .distantPast, here.last))
+        }
+        return all
     }
 
     func frequent(_ limit: Int, now: Date = Date(), space: UUID? = nil) -> [Trace] {
@@ -420,7 +438,7 @@ final class History: ObservableObject {
                 if node.isFolder { walk(node.children ?? []); continue }
                 guard let text = node.url, let url = URL(string: text),
                       url.scheme == "http" || url.scheme == "https" else { continue }
-                let key = Address.pretty(url).lowercased()
+                let key = History.key(for: url)
                 guard !key.isEmpty, keys.insert(key).inserted else { continue }
                 places.append(Visit(url: text, key: key, title: node.title, count: 0, last: .distantPast))
             }
@@ -594,6 +612,18 @@ final class History: ObservableObject {
     init(file: URL) {
         storage = file
         load()
+        if pendingPortKeys {
+            pendingPortKeys = false
+            save()
+            // A site kept out of Frequent before a port was part of a place
+            // was every server on its host: each keeps out now by its own
+            // row. One kept out from now on is only that server.
+            let spread = History.hiddenPorts(unfrequent, sites: visits.keys)
+            if spread != unfrequent {
+                unfrequent = spread
+                if storage == History.file { Store.settings.set(unfrequent.sorted(), forKey: History.unfrequentKey) }
+            }
+        }
         counted = visits.count
         if visits.count > 500 { scheduleIndex() }
     }
@@ -633,10 +663,11 @@ final class History: ObservableObject {
         // visit to the site. Without this, typing three letters offers the
         // article you happened to open last week rather than the front page,
         // and nobody types a domain meaning to land halfway down it.
-        if let host = url.host(), key.contains("/") {
-            let root = (host.hasPrefix("www.") ? String(host.dropFirst(4)) : host).lowercased()
+        if url.host() != nil, key.contains("/") {
+            let front = URL(string: "/", relativeTo: url)!.absoluteURL
+            let root = History.key(for: front)
             var home = visits[root] ?? Visit(
-                url: URL(string: "/", relativeTo: url)!.absoluteURL.absoluteString, key: root, title: "", count: 0, last: Date()
+                url: front.absoluteString, key: root, title: "", count: 0, last: Date()
             )
             home.count += 1
             home.last = Date()
@@ -685,7 +716,7 @@ final class History: ObservableObject {
     /// A visit counted before its page had a title (Browser.noticeCommit):
     /// the title it has now.
     func retitle(_ url: URL, title: String) {
-        let key = Address.pretty(url).lowercased()
+        let key = History.key(for: url)
         guard !title.isEmpty, var seen = visits[key], seen.title != title else { return }
         seen.title = title
         visits[key] = seen
@@ -696,7 +727,7 @@ final class History: ObservableObject {
     /// the page lands; this only says it was meant.
     func typedIn(_ url: URL) {
         guard url.scheme == "http" || url.scheme == "https" else { return }
-        let key = Address.pretty(url).lowercased()
+        let key = History.key(for: url)
         guard !key.isEmpty else { return }
         var seen = visits[key] ?? Visit(url: url.absoluteString, key: key, title: "", count: 0, last: Date())
         seen.typed = (seen.typed ?? 0) + 1
@@ -713,7 +744,7 @@ final class History: ObservableObject {
 
     nonisolated private static func merge(_ url: URL, title: String, count: Int, typed: Int, last: Date, into visits: inout [String: Visit]) {
         guard url.scheme == "http" || url.scheme == "https" else { return }
-        let key = Address.pretty(url).lowercased()
+        let key = History.key(for: url)
         guard !key.isEmpty else { return }
         if var seen = visits[key] {
             seen.count += count
@@ -877,13 +908,13 @@ final class History: ObservableObject {
     /// search's, and a new search opened in a tab read "cmux next - Google
     /// Search" while "cmux" loaded. A query that differs has no known name.
     func title(of url: URL) -> String? {
-        guard let seen = visits[Address.pretty(url).lowercased()], !seen.title.isEmpty else { return nil }
+        guard let seen = visits[History.key(for: url)], !seen.title.isEmpty else { return nil }
         guard (url.query() ?? "") == (URL(string: seen.url)?.query() ?? "") else { return nil }
         return seen.title
     }
 
     func retitle(_ url: URL, _ title: String) {
-        let key = Address.pretty(url).lowercased()
+        let key = History.key(for: url)
         guard !title.isEmpty, var seen = visits[key], seen.title != title else { return }
         seen.title = title
         visits[key] = seen
@@ -985,14 +1016,19 @@ final class History: ObservableObject {
         var all = visits
         var changed = false
         for place in synced {
-            let key = Address.pretty(place.url).lowercased()
+            let key = History.key(for: place.url)
             guard !key.isEmpty, place.url.scheme == "http" || place.url.scheme == "https" else { continue }
             if var seen = all[key] {
                 let newer = place.last > seen.last
-                let takeTitle = !place.title.isEmpty && (newer || seen.title.isEmpty) && place.title != seen.title
+                // A title only with its own address: an older visit's says
+                // nothing of the page this one is.
+                let takeTitle = !place.title.isEmpty && place.title != seen.title
+                    && (newer || (seen.title.isEmpty && seen.url == place.url.absoluteString))
                 let takeTyped = place.typed && (seen.typed ?? 0) < 1
                 guard newer || takeTitle || takeTyped else { continue }
                 seen.last = max(seen.last, place.last)
+                // The newer visit's address goes with its title, as a visit here takes its own.
+                if newer, takeTitle || place.title == seen.title { seen.url = place.url.absoluteString }
                 if takeTitle { seen.title = place.title }
                 if takeTyped { seen.typed = 1 }
                 all[key] = seen
@@ -1037,6 +1073,12 @@ final class History: ObservableObject {
         return cuts
     }
 
+    /// Deletions a flush took but couldn't tell, for the next one. A newer
+    /// deletion of the same place since stays.
+    func keepCuts(_ untold: [String: Date]) {
+        cuts.merge(untold) { now, _ in now }
+    }
+
     /// Every place last been to since a moment.
     func forget(since: Date) {
         visits = visits.filter { $0.value.last < since }
@@ -1078,13 +1120,44 @@ final class History: ObservableObject {
         save()
     }
 
-    /// The history's key for a page: what you would have typed to get there.
-    static func key(for url: URL) -> String { Address.pretty(url).lowercased() }
+    /// The history's key for a page: what you would have typed to get there,
+    /// the port too when it isn't the scheme's own. localhost:3000 and
+    /// localhost:4000 are two servers, two places, as Arc lists them; the
+    /// key had no port, so all of localhost was one row going to whichever
+    /// server made it first. The same as sync's key (SyncVisit.key).
+    nonisolated static func key(for url: URL) -> String {
+        Address.pretty(url, port: ownPort(url) != nil).lowercased()
+    }
+
+    /// The port an address names that isn't its scheme's own: 3000 for
+    /// localhost:3000, nil for https://example.com:443.
+    nonisolated static func ownPort(_ url: URL) -> Int? {
+        guard let port = url.port else { return nil }
+        switch url.scheme?.lowercased() {
+        case "http": return port == 80 ? nil : port
+        case "https": return port == 443 ? nil : port
+        default: return port
+        }
+    }
 
     /// Sites forgotten from the empty field's Frequent. A site there stands
     /// for all its pages, so forgetting the page it showed would only bring
     /// up the next one; it stays out, as a tile removed from Chrome's Most
     /// Visited does, and is still found by typing.
+    /// The sites kept out of Frequent with, for each host kept out without
+    /// a port, its servers on other ports: by every place's site, as
+    /// Frequent groups them, since a server's pages can be kept without a
+    /// row of its own.
+    nonisolated static func hiddenPorts(_ hidden: Set<String>, sites keys: some Sequence<String>) -> Set<String> {
+        guard !hidden.isEmpty else { return hidden }
+        var all = hidden
+        for key in keys {
+            let site = String(key.prefix { $0 != "/" })
+            if hidden.contains(History.bareHost(site)) { all.insert(site) }
+        }
+        return all
+    }
+
     private(set) lazy var unfrequent: Set<String> = Set(storage == History.file ? Store.settings.stringArray(forKey: History.unfrequentKey) ?? [] : [])
     private static let unfrequentKey = "history.unfrequent"
 
@@ -1334,6 +1407,26 @@ final class History: ObservableObject {
         return offers
     }
 
+    func fieldSuggestions(for typed: String, limit: Int = 5, now: Date = Date()) -> [Suggestion] {
+        var offers = suggestions(for: typed, limit: limit, now: now)
+        let needle = strip(typed)
+        // A host prefix should open the site's home page ahead of a deep
+        // link reached incidentally. Reserve its row even when five articles
+        // would otherwise fill the list. Repeated explicit choices still win.
+        if needle.count > 1, let first = offers.first, first.kind == .visited,
+           !first.bookmarked, (visits[first.key]?.typed ?? 0) < 2,
+           let slash = first.key.firstIndex(of: "/") {
+            let host = String(first.key[..<slash])
+            if host.hasPrefix(needle), let home = visits[host], let url = URL(string: home.url) {
+                offers.removeAll { $0.key == host }
+                offers.insert(Suggestion(key: host, title: home.title, url: url, kind: .visited,
+                                         bookmarked: marked.contains(host)), at: 0)
+                if offers.count > limit { offers.removeLast() }
+            }
+        }
+        return offers
+    }
+
     /// What the field should draw grayed out after the caret: the rest of the
     /// best match, or nothing if it doesn't carry on from what was typed.
     func completion(for typed: String, among options: [Suggestion]) -> String? {
@@ -1464,12 +1557,118 @@ final class History: ObservableObject {
     private static var file: URL { Store.file("history.json") }
 
     private func load() {
-        guard let storage, let data = try? Data(contentsOf: storage) else { return }
-        guard let list = try? JSONDecoder().decode([Visit].self, from: data) else {
+        guard let storage else { return }
+        guard let read = HistoryDisk.read(storage) else {
             Store.quarantine(storage)
+            disk = HistoryDisk(base: storage)
             return
         }
-        visits = Dictionary(list.map { ($0.key, $0) }, uniquingKeysWith: { a, b in a.last >= b.last ? a : b })
+        var loaded = read.visits
+        disk = HistoryDisk(base: storage, journalBytes: read.journalBytes)
+        // What the files hold, for the writer to tell what changed since.
+        let held = loaded
+        if let disk { History.writes.async { disk.remember(held) } }
+        if History.keyPorts(&loaded) { pendingPortKeys = true }
+        visits = loaded
+    }
+
+    /// The files under `storage`, written on `writes` only.
+    private var disk: HistoryDisk?
+
+    /// Set when `load` gave places their ports, to write them down once.
+    private var pendingPortKeys = false
+
+    /// Places kept before the key had a port (`key(for:)`), given theirs:
+    /// a page at localhost:3000 comes under localhost:3000/…, and the one
+    /// row every server on a host shared (all its pages' visits counted
+    /// toward it) becomes a row for each port, counted by that port's
+    /// pages, the visits to the row itself staying with the server it
+    /// went to. Only addresses with a port of their own move. Whether
+    /// anything did.
+    @discardableResult
+    nonisolated static func keyPorts(_ visits: inout [String: Visit]) -> Bool {
+        var shared: [Visit] = []
+        var moved: [Visit] = []
+        for (key, visit) in visits {
+            guard let url = URL(string: visit.url), ownPort(url) != nil else { continue }
+            let now = History.key(for: url)
+            guard now != key else { continue }
+            visits[key] = nil
+            if key.contains("/") { moved.append(visit) } else { shared.append(visit) }
+        }
+        guard !shared.isEmpty || !moved.isEmpty else { return false }
+        func fold(_ visit: Visit, under key: String) {
+            var visit = visit
+            visit.key = key
+            guard var seen = visits[key] else { visits[key] = visit; return }
+            seen.count += visit.count
+            if let typed = visit.typed { seen.typed = (seen.typed ?? 0) + typed }
+            if visit.last > seen.last { seen.last = visit.last; seen.url = visit.url; if !visit.title.isEmpty { seen.title = visit.title } }
+            if seen.title.isEmpty { seen.title = visit.title }
+            seen.spaces = joined(seen.spaces, visit.spaces)
+            visits[key] = seen
+        }
+        // Each port's pages, and what they add up to, by the row's key: in
+        // all and in each space.
+        var ports: [String: (count: Int, last: Date, url: String, spaces: [String: SpaceVisits]?)] = [:]
+        for page in moved {
+            guard let url = URL(string: page.url) else { continue }
+            fold(page, under: History.key(for: url))
+            let front = URL(string: "/", relativeTo: url)!.absoluteURL
+            let root = History.key(for: front)
+            let was = ports[root]
+            ports[root] = ((was?.count ?? 0) + page.count, max(was?.last ?? .distantPast, page.last), front.absoluteString,
+                           joined(was?.spaces, page.spaces))
+        }
+        // The row each host's servers shared: moved, when the address it
+        // kept had a port, or left where it is, when it was the scheme's
+        // own. Its visits are shared out, in all and in each space: each
+        // port's row as many as its pages had, scaled down to the row's own
+        // when the pages had more (counts brought in from another browser
+        // never reached the row), and what is left, the visits to the row
+        // itself, stays with the server it went to. The host counts for no
+        // more than it did.
+        var hosts = Set(ports.keys.map(History.bareHost))
+        func split(_ host: String, _ row: Visit?, under own: String?) {
+            let mine = ports.filter { History.bareHost($0.key) == host }
+            guard var row, let own else {
+                for (key, port) in mine {
+                    fold(Visit(url: port.url, key: key, title: "", count: port.count, last: port.last, spaces: port.spaces), under: key)
+                }
+                return
+            }
+            let pages = mine.values.reduce(0) { $0 + $1.count }
+            let budget = min(row.count, pages)
+            var given = 0
+            var left = row.spaces ?? [:]
+            for (key, port) in mine.sorted(by: { $0.key < $1.key }) {
+                let count = pages == 0 ? 0 : budget * port.count / pages
+                given += count
+                var spaces: [String: SpaceVisits] = [:]
+                for (id, here) in port.spaces ?? [:] {
+                    let share = min(pages == 0 ? 0 : here.count * budget / pages, left[id]?.count ?? 0)
+                    guard share > 0 else { continue }
+                    spaces[id] = SpaceVisits(count: share, last: here.last)
+                    left[id]?.count -= share
+                }
+                guard count > 0 || key == own else { continue }
+                fold(Visit(url: port.url, key: key, title: "", count: count, last: port.last, spaces: spaces.isEmpty ? nil : spaces), under: key)
+            }
+            row.count -= given
+            left = left.filter { $0.value.count > 0 }
+            row.spaces = left.isEmpty ? nil : left
+            if own == host { visits[host] = nil }
+            if row.count > 0 || (row.typed ?? 0) > 0 || own != host || visits[own] != nil { fold(row, under: own) }
+        }
+        for row in shared {
+            guard let url = URL(string: row.url) else { continue }
+            let own = History.key(for: url)
+            let host = History.bareHost(own)
+            hosts.remove(host)
+            split(host, row, under: own)
+        }
+        for host in hosts { split(host, visits[host], under: visits[host] == nil ? nil : host) }
+        return true
     }
 
     /// Coalesced writes keep every imported visit. Encoding and disk work
@@ -1488,13 +1687,11 @@ final class History: ObservableObject {
     private func persist(then done: @escaping () -> Void = {}) {
         guard let storage else { done(); return }
         let snapshot = visits
+        let disk = disk ?? HistoryDisk(base: storage)
+        self.disk = disk
         History.writes.async {
             defer { done() }
-            guard let data = MainBudget.chunk("history.persist", { try? JSONEncoder().encode(Array(snapshot.values)) }) else { return }
-            try? FileManager.default.createDirectory(
-                at: storage.deletingLastPathComponent(), withIntermediateDirectories: true
-            )
-            try? data.write(to: storage, options: .atomic)
+            MainBudget.chunk("history.persist") { disk.write(snapshot) }
         }
     }
 
@@ -1550,3 +1747,100 @@ final class History: ObservableObject {
         ("amazon.fr", "Amazon"), ("leboncoin.fr", "leboncoin"), ("lemonde.fr", "Le Monde"),
     ]
 }
+
+/// History on disk: `history.json`, every place as it was at the last whole
+/// write, and beside it a journal of the places changed since, one line of
+/// them per save. A page load changes one place or two; writing the whole
+/// file for it, tens of thousands of places and megabytes, after every page
+/// load wrote gigabytes an hour, past macOS's daily disk write limit within
+/// the hour (GitHub #1336, evals/disk-writes: 3.3 GB/h with 40,000 places).
+/// The file is written whole again when the journal has grown as large as
+/// it, and at once when a place is forgotten: a forgotten page's address
+/// stays in no journal line on disk. Confined to History.writes.
+final class HistoryDisk: @unchecked Sendable {
+    let base: URL
+    var journal: URL { base.appendingPathExtension("journal") }
+    /// What the files hold, as each place's hash by its key; nil until
+    /// known, and then the next write is a whole one.
+    private var written: [String: Int]?
+    private var journalBytes: Int
+    private var baseBytes = 0
+    /// The journal's floor before it is folded into the file.
+    static let minimumJournal = 256 * 1024
+
+    init(base: URL, journalBytes: Int = 0) {
+        self.base = base
+        self.journalBytes = journalBytes
+        baseBytes = ((try? FileManager.default.attributesOfItem(atPath: base.path))?[.size] as? Int) ?? 0
+    }
+
+    /// The places the files hold, as loaded.
+    func remember(_ visits: [String: Visit]) {
+        written = visits.mapValues(\.hashValue)
+    }
+
+    func write(_ snapshot: [String: Visit]) {
+        guard let written else { rewrite(snapshot); return }
+        if written.keys.contains(where: { snapshot[$0] == nil }) { rewrite(snapshot); return }
+        var changed: [Visit] = []
+        var hashes = written
+        for (key, visit) in snapshot {
+            let hash = visit.hashValue
+            if written[key] != hash { changed.append(visit); hashes[key] = hash }
+        }
+        guard !changed.isEmpty else { return }
+        guard var line = try? JSONEncoder().encode(changed) else { return }
+        line.append(0x0A)
+        if journalBytes + line.count > max(baseBytes, Self.minimumJournal) || !append(line) {
+            rewrite(snapshot); return
+        }
+        journalBytes += line.count
+        self.written = hashes
+    }
+
+    private func append(_ line: Data) -> Bool {
+        let manager = FileManager.default
+        if !manager.fileExists(atPath: journal.path) {
+            guard manager.createFile(atPath: journal.path, contents: nil, attributes: [.posixPermissions: 0o600]) else { return false }
+        }
+        guard let handle = try? FileHandle(forWritingTo: journal) else { return false }
+        defer { try? handle.close() }
+        do {
+            try handle.seekToEnd()
+            try handle.write(contentsOf: line)
+            return true
+        } catch { return false }
+    }
+
+    /// The whole file, then no journal: a journal left by a crash between
+    /// the two only says again what the file says.
+    private func rewrite(_ snapshot: [String: Visit]) {
+        guard let data = try? JSONEncoder().encode(Array(snapshot.values)) else { return }
+        try? FileManager.default.createDirectory(at: base.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard (try? data.write(to: base, options: .atomic)) != nil else { written = nil; return }
+        try? FileManager.default.removeItem(at: journal)
+        baseBytes = data.count
+        journalBytes = 0
+        written = snapshot.mapValues(\.hashValue)
+    }
+
+    /// The file's places with the journal's changes over them, newest last,
+    /// and the journal's size; nil for a file that is there and won't
+    /// decode. A last line cut short by a crash is left out.
+    static func read(_ base: URL) -> (visits: [String: Visit], journalBytes: Int)? {
+        var visits: [String: Visit] = [:]
+        if let data = try? Data(contentsOf: base) {
+            guard let list = try? JSONDecoder().decode([Visit].self, from: data) else { return nil }
+            visits = Dictionary(list.map { ($0.key, $0) }, uniquingKeysWith: { a, b in a.last >= b.last ? a : b })
+        }
+        let journal = base.appendingPathExtension("journal")
+        guard let lines = try? Data(contentsOf: journal) else { return (visits, 0) }
+        let decoder = JSONDecoder()
+        for line in lines.split(separator: 0x0A) {
+            guard let changed = try? decoder.decode([Visit].self, from: line) else { continue }
+            for visit in changed { visits[visit.key] = visit }
+        }
+        return (visits, lines.count)
+    }
+}
+
